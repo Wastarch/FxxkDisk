@@ -465,14 +465,22 @@ impl ScanView {
         // 文字单独取色：浅色主题下 accent 直接作文字对比度不够
         let text_color = usage_text_color(percent, theme.warning, theme.danger, theme.foreground);
 
+        // 选中/hover 不能用 theme.accent：shadcn 语义下它是浅色高亮背景，
+        // Default Light 为 neutral-100 近白色，边框几乎不可见（capacity.rs 有同样踩坑记录）。
+        // 改用 chart_2（实测浅色下可见），选中态额外叠一层淡底色与 hover 区分。
         div()
             .id(("vol", idx))
             .p_4()
             .rounded_lg()
             .border_1()
-            .border_color(if selected { theme.accent } else { border })
+            .border_color(if selected { theme.chart_2 } else { border })
+            .bg(if selected {
+                theme.chart_2.opacity(0.06)
+            } else {
+                transparent_black()
+            })
             .cursor_pointer()
-            .hover(|d| d.border_color(theme.accent))
+            .hover(|d| d.border_color(theme.chart_2))
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.selected = Some(idx);
                 cx.notify();
