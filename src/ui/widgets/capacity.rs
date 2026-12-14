@@ -26,13 +26,20 @@ pub const USAGE_WARN: f64 = 80.0;
 /// （Default Light 下为 neutral-100，接近白色），
 /// 拿它当填充色在白底上几乎不可见 —— 这个坑实测踩过一次。
 pub fn usage_color(percent: f64, normal: Hsla, warning: Hsla, danger: Hsla) -> Hsla {
-    if percent >= USAGE_DANGER {
-        danger
-    } else if percent >= USAGE_WARN {
-        warning
-    } else {
-        normal
+    match quantize(percent) {
+        p if p >= USAGE_DANGER => danger,
+        p if p >= USAGE_WARN => warning,
+        _ => normal,
     }
+}
+
+/// 阈值比较前先把百分数对齐到**展示精度**（1 位小数）。
+///
+/// 不这么做会出现"写 80.0% 却按正常色显示"的矛盾：实测 D 盘
+/// 237.88 / 297.36 = 79.997%，UI 显示 `80.0%`，但原始值没到 80，
+/// 于是数字说"已到警戒线"、颜色说"没事"。用户只会觉得这软件不靠谱。
+fn quantize(percent: f64) -> f64 {
+    (percent * 10.0).round() / 10.0
 }
 
 /// 按使用率返回**文字**用色。
@@ -40,6 +47,7 @@ pub fn usage_color(percent: f64, normal: Hsla, warning: Hsla, danger: Hsla) -> H
 /// 与填充色分开：浅色主题下 `accent` 作为文字对比度不足，
 /// 实测 79.5% 那行几乎看不见。文字一律加深一档。
 pub fn usage_text_color(percent: f64, warning: Hsla, danger: Hsla, foreground: Hsla) -> Hsla {
+    let percent = quantize(percent);
     if percent >= USAGE_DANGER {
         danger
     } else if percent >= USAGE_WARN {
@@ -171,68 +179,52 @@ impl RenderOnce for UsageRing {
             .flex()
             .items_center()
             .justify_center()
-            // 两层 canvas：底层轨道环，上层进度弧
+            // 轨道环与进度弧**共用一个 canvas**。
+            //
+            // 早先写成两个 canvas 当 flex 兄弟节点，实测两个 120px 的方框
+            // 在 120px 容器里放不下，于是轨道被挤到左边、弧线被挤到右边，
+            // 画出来像"两个错位的圆"（实机截图可见）。绝对定位能修，
+            // 但一个 canvas 里连画两笔更简单，也省一层元素。
             .child(
                 canvas(
                     move |_bounds, _window, _cx| {},
                     move |bounds, _state, window, _cx| {
+                        // Pixels 是 newtype，几何运算一律先转 f32 再用 px() 包回，
+                        // 直接与裸 f32 相加会类型不匹配。
                         let center = bounds.center();
                         let side = f32::from(bounds.size.width.min(bounds.size.height));
                         let radius = side / 2.0 - thickness / 2.0;
                         if radius <= 0.5 {
                             return;
                         }
-
-                        // Pixels 是 newtype，几何运算一律先转 f32 再用 px() 包回，
-                        // 直接与裸 f32 相加会类型不匹配。
                         let cx_f = f32::from(center.x);
                         let cy_f = f32::from(center.y);
 
-                        // 完整圆环：两段半圆弧拼成
-                        let mut builder = PathBuilder::stroke(px(thickness));
-                        builder.move_to(point(px(cx_f + radius), px(cy_f)));
-                        // 上半圆
-                        builder.arc_to(
+                        // 1) 完整圆环：两段半圆弧拼成
+                        let mut ring = PathBuilder::stroke(px(thickness));
+                        ring.move_to(point(px(cx_f + radius), px(cy_f)));
+                        ring.arc_to(
                             point(px(radius), px(radius)),
                             px(0.0),
                             false,
                             true,
                             point(px(cx_f - radius), px(cy_f)),
                         );
-                        // 下半圆
-                        builder.arc_to(
+                        ring.arc_to(
                             point(px(radius), px(radius)),
                             px(0.0),
                             false,
                             true,
                             point(px(cx_f + radius), px(cy_f)),
                         );
-
-                        if let Ok(path) = builder.build() {
+                        if let Ok(path) = ring.build() {
                             window.paint_path(path, track);
                         }
-                    },
-                )
-                .size(px(size_px)),
-            )
-            .child(
-                canvas(
-                    move |_bounds, _window, _cx| {},
-                    move |bounds, _state, window, _cx| {
+
+                        // 2) 进度弧：从 12 点方向顺时针扫过 percent%
                         if percent <= 0.05 {
                             return;
                         }
-                        let center = bounds.center();
-                        let side = f32::from(bounds.size.width.min(bounds.size.height));
-                        let radius = side / 2.0 - thickness / 2.0;
-                        if radius <= 0.5 {
-                            return;
-                        }
-
-                        let cx_f = f32::from(center.x);
-                        let cy_f = f32::from(center.y);
-
-                        // 从 12 点方向顺时针扫过 percent% 的角度
                         let start_angle = -std::f32::consts::FRAC_PI_2;
                         let sweep = (percent as f32 / 100.0) * std::f32::consts::TAU;
                         let end_angle = start_angle + sweep;
@@ -246,18 +238,17 @@ impl RenderOnce for UsageRing {
                             px(cy_f + radius * end_angle.sin()),
                         );
 
-                        let mut builder = PathBuilder::stroke(px(thickness));
-                        builder.move_to(start);
+                        let mut arc = PathBuilder::stroke(px(thickness));
+                        arc.move_to(start);
                         // sweep 超过 180° 时必须置 large_arc，否则会画成劣弧
-                        builder.arc_to(
+                        arc.arc_to(
                             point(px(radius), px(radius)),
                             px(0.0),
                             sweep > std::f32::consts::PI,
                             true,
                             end,
                         );
-
-                        if let Ok(path) = builder.build() {
+                        if let Ok(path) = arc.build() {
                             window.paint_path(path, color);
                         }
                     },
@@ -321,6 +312,8 @@ mod tests {
         assert_eq!(usage_color(80.0, accent, warning, danger), warning);
         assert_eq!(usage_color(90.0, accent, warning, danger), danger);
         assert_eq!(usage_color(79.9, accent, warning, danger), accent);
+        // 79.997 在界面上显示为 80.0%，颜色必须跟着显示值走（否则数字与颜色互相矛盾）
+        assert_eq!(usage_color(79.997, accent, warning, danger), warning);
     }
 
     #[test]

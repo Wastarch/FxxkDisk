@@ -25,8 +25,8 @@
 //! 深色主题（M5/G2）在此文件追加一组 Token 覆写即可，阈值语义不变。
 
 // gpui 类型一律经 gpui_kit 再导出使用（本项目无直接 gpui 依赖）
-use gpui_kit::{App, Hsla, px, rgb};
 use gpui_kit::component::Theme;
+use gpui_kit::{App, Hsla, px, rgb};
 
 /// 把设计 Token 写入全局主题。
 ///
@@ -59,6 +59,18 @@ pub fn apply(cx: &mut App) {
         theme.warning = rgb(0xD97706).into();
         theme.danger = rgb(0xDC2626).into();
         theme.success = rgb(0x16A34A).into();
+
+        // 按钮 primary 变体有**独立**的一份令牌，不跟随 `primary` 回落。
+        //
+        // 实测：只改 `theme.primary` 时，`.primary()` 按钮与 `primary` 态 Tab
+        // 仍是主题文件里的默认深色（近黑），与设计稿的 #2563EB 不一致。
+        // 原因是 Button 取色走 `tokens.button_primary`（可为渐变），
+        // 而默认主题显式给了它值，回落链不会生效。
+        // 这四个字段必须一起写，`Theme::update` 会把它们同步回 tokens。
+        theme.button_primary = primary;
+        theme.button_primary_hover = rgb(0x1D4ED8).into();
+        theme.button_primary_active = rgb(0x1E40AF).into();
+        theme.button_primary_foreground = rgb(0xFFFFFF).into();
 
         // 圆角：控件 8 / 卡片弹窗 12
         theme.radius = px(8.0);
