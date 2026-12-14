@@ -6,3 +6,4 @@
 pub mod overview;
 pub mod ranking;
 pub mod scan;
+pub mod treemap;

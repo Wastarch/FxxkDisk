@@ -79,3 +79,18 @@ pub enum PlatformError {
     /// 其他系统错误，附带原始错误码
     Os { code: u32, message: String },
 }
+
+/// 在文件管理器中打开目录。
+///
+/// 业务层只调这个函数，不出现 `cfg(windows)` 分支。
+pub fn open_dir(path: &std::path::Path) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        windows::shell::open_dir(path)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        Err("当前平台暂不支持打开目录".to_string())
+    }
+}

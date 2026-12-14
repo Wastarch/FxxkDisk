@@ -31,7 +31,7 @@ use gpui_kit::*;
 
 use crate::core::scan::RankTab;
 use crate::ui::session::Session;
-use crate::ui::views::{overview, ranking, scan};
+use crate::ui::views::{overview, ranking, scan, treemap};
 use crate::ui::widgets::ElementWhenExt as _;
 
 /// 视图标识。顺序即左侧导航顺序（与 PRD 第 5 节 IA 一致）。
@@ -92,32 +92,46 @@ impl ViewId {
         }
     }
 
+    /// 从命令行参数取视图（`--view treemap`）。
+    ///
+    /// 仅供自动化验证与调试：图形界面里正常走导航即可。
+    pub fn from_slug(s: &str) -> Option<ViewId> {
+        ViewId::ALL
+            .into_iter()
+            .find(|v| v.slug().eq_ignore_ascii_case(s))
+    }
+
+    /// 命令行用短名，与中文标签解耦（标签会改，脚本不该跟着改）。
+    pub fn slug(self) -> &'static str {
+        match self {
+            ViewId::Overview => "overview",
+            ViewId::Scan => "scan",
+            ViewId::Treemap => "treemap",
+            ViewId::Ranking => "ranking",
+            ViewId::Duplicate => "duplicate",
+            ViewId::Cleanup => "cleanup",
+            ViewId::Audit => "audit",
+            ViewId::Settings => "settings",
+        }
+    }
+
     /// 尚未实现的视图返回其剩余里程碑，供导航上标注「待做」。
     ///
     /// 标注是有意为之：宁可让占位页诚实说明"排期在 M3"，
     /// 也不要放一个能点但毫无反馈的空壳。
     pub fn pending_stage(self) -> Option<&'static str> {
         match self {
-            ViewId::Treemap => Some("M1"),
             ViewId::Duplicate => Some("M2"),
             ViewId::Cleanup => Some("M3"),
             ViewId::Audit => Some("M3"),
             ViewId::Settings => Some("M5"),
-            ViewId::Overview | ViewId::Scan | ViewId::Ranking => None,
+            ViewId::Overview | ViewId::Scan | ViewId::Treemap | ViewId::Ranking => None,
         }
     }
 
     /// 占位页文案：(副标题, 计划要点)。仅在 `pending_stage` 为 Some 时使用。
     fn plan(self) -> (&'static str, &'static [&'static str]) {
         match self {
-            ViewId::Treemap => (
-                "M1 任务 1.9 · 全项目唯一的 L 级任务，设计稿 f5 帧已确认",
-                &[
-                    "squarified 算法：面积映射体积，同级按体积降序铺排",
-                    "仅渲染当前可视层，不做深层递归绘制（避免爆帧）",
-                    "单击矩形下钻一层，面包屑逐级回退，双击文件行打开所在目录",
-                ],
-            ),
             ViewId::Duplicate => (
                 "M2 任务 2.4 / 2.5 · 依赖 M1 的同一份遍历结果，不二次走盘",
                 &[
@@ -150,7 +164,7 @@ impl ViewId {
                     "冲突校验（同一路径既排除又清理）实时阻断保存 + 导入导出",
                 ],
             ),
-            ViewId::Overview | ViewId::Scan | ViewId::Ranking => ("", &[]),
+            ViewId::Overview | ViewId::Scan | ViewId::Treemap | ViewId::Ranking => ("", &[]),
         }
     }
 }
@@ -165,14 +179,20 @@ pub struct AppShell {
 impl AppShell {
     /// 创建外壳。`auto_scan` 为 Some 时启动后立即扫描该路径
     /// （`--scan` 参数，用于自动化验证与命令行场景，免去人工点击）。
+    /// `start_view` 在扫描启动**之后**生效，因此 `--scan X --view treemap`
+    /// 能直接落在已有数据的下钻页，便于自动化截图验收。
     pub fn new_with_auto_scan(
         window: &mut Window,
         cx: &mut Context<Self>,
         auto_scan: Option<PathBuf>,
+        start_view: Option<ViewId>,
     ) -> Self {
         let mut shell = Self::new(window, cx);
         if let Some(path) = auto_scan {
             shell.start_scan(path, cx);
+        }
+        if let Some(view) = start_view {
+            shell.view = view;
         }
         shell
     }
@@ -238,6 +258,45 @@ impl AppShell {
         cx.notify();
     }
 
+    // ---- 空间下钻（A3） ----
+
+    /// 单击矩形：选中，已在选中态则下钻（T4 交互约定）。
+    pub fn treemap_click(&mut self, idx: u32, cx: &mut Context<Self>) {
+        self.session.treemap_click(idx);
+        cx.notify();
+    }
+
+    pub fn treemap_drill(&mut self, idx: u32, cx: &mut Context<Self>) {
+        self.session.treemap_drill(idx);
+        cx.notify();
+    }
+
+    pub fn treemap_up(&mut self, cx: &mut Context<Self>) {
+        self.session.treemap_up();
+        cx.notify();
+    }
+
+    /// 面包屑回退到第 `depth` 层（1 = 扫描根）。
+    pub fn treemap_up_to(&mut self, depth: usize, cx: &mut Context<Self>) {
+        self.session.treemap_up_to(depth);
+        cx.notify();
+    }
+
+    /// 在资源管理器中打开指定节点对应的目录。
+    pub fn treemap_open(&mut self, idx: u32, cx: &mut Context<Self>) {
+        let Some(path) = self
+            .session
+            .tree()
+            .map(|t| t.path_of(idx))
+            .filter(|p| !p.is_empty())
+        else {
+            return;
+        };
+        // 失败提示留给 M3 的 toast 组件；这里静默，不打断用户当前操作
+        let _ = crate::platform::open_dir(std::path::Path::new(&path));
+        cx.notify();
+    }
+
     // ---- 视图偏好 ----
 
     pub fn set_tab(&mut self, tab: RankTab, cx: &mut Context<Self>) {
@@ -289,6 +348,7 @@ impl Render for AppShell {
             ViewId::Overview => overview::render(&self.session, cx),
             ViewId::Scan => scan::render(&self.session, cx),
             ViewId::Ranking => ranking::render(&self.session, cx),
+            ViewId::Treemap => treemap::render(&self.session, cx),
             other => self.render_pending(other, cx),
         };
 

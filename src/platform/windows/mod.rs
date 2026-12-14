@@ -2,4 +2,5 @@
 //!
 //! 所有 `unsafe` 与 Win32 调用集中在此，业务层不感知。
 
+pub mod shell;
 pub mod volume;

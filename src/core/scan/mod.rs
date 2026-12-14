@@ -46,6 +46,7 @@ pub use types::{
     ScanProgress, pick_ranks,
 };
 
+use crate::core::analyze::{SpaceTree, TreeBuilder};
 use crate::core::guard::PathGuard;
 
 /// 连续错误达到此阈值后跳过该子树并标记降级。
@@ -56,6 +57,17 @@ const CONSECUTIVE_ERROR_LIMIT: u32 = 100;
 
 /// 失败明细最多保留条数，防止坏盘时内存被错误列表撑爆。
 const MAX_ISSUES_KEPT: usize = 500;
+
+/// 待处理目录。
+///
+/// 除路径外还要带「是否隐藏/系统目录」标志：该属性只能在**父目录枚举时**
+/// 从 `DirEntry` 拿到（Windows 下是枚举结果的缓存，不额外产生系统调用），
+/// 真正处理该目录时已经拿不到父条目了。Treemap 靠它给系统区域加灰色 + 盾牌 [A7]。
+#[derive(Debug, Clone)]
+struct QueueItem {
+    path: PathBuf,
+    system: bool,
+}
 
 /// 扫描控制句柄。
 ///
@@ -286,10 +298,21 @@ fn run_scan(
 ) -> ScanOutcome {
     let started = Instant::now();
 
-    let queue: Arc<Mutex<Vec<PathBuf>>> = Arc::new(Mutex::new(cfg.roots.clone()));
+    let queue: Arc<Mutex<Vec<QueueItem>>> = Arc::new(Mutex::new(
+        cfg.roots
+            .iter()
+            .map(|p| QueueItem {
+                path: p.clone(),
+                system: false,
+            })
+            .collect(),
+    ));
     let pending = Arc::new(AtomicUsize::new(cfg.roots.len()));
     let cond = Arc::new(Condvar::new());
     let counters = Arc::new(SharedCounters::default());
+    // 目录树：8 个 worker 共享，每处理完一个目录插一次（目录数约为文件数的 1%，
+    // 相对于队列锁的两次加解锁，这一把锁可以忽略）
+    let tree = Arc::new(Mutex::new(TreeBuilder::new(cfg.roots.clone())));
 
     let (agg_tx, agg_rx) = mpsc::channel::<LocalStats>();
 
@@ -304,13 +327,14 @@ fn run_scan(
         let cn = Arc::clone(&counters);
         let ca = Arc::clone(&cancel);
         let pa = Arc::clone(&pause);
+        let tr = Arc::clone(&tree);
         let out = agg_tx.clone();
         let cfg_w = cfg.clone();
 
         match thread::Builder::new()
             .name("fxxk-scan-worker".into())
             .spawn(move || {
-                let stats = worker_loop(&q, &p, &c, &cn, &ca, &pa, &cfg_w);
+                let stats = worker_loop(&q, &p, &c, &cn, &ca, &pa, &tr, &cfg_w);
                 let _ = out.send(stats);
             }) {
             Ok(h) => workers.push(h),
@@ -377,6 +401,12 @@ fn run_scan(
     }
     drop(tx);
 
+    // worker 已 join，Arc 只剩本地这一份，可以取回 TreeBuilder 收尾
+    let tree = Arc::try_unwrap(tree)
+        .ok()
+        .map(|m| m.into_inner().unwrap_or_else(|e| e.into_inner()).finish())
+        .unwrap_or_else(SpaceTree::empty);
+
     ScanOutcome {
         progress: ScanProgress {
             files: merged.files,
@@ -395,19 +425,22 @@ fn run_scan(
             .map(|(ext, (cnt, size))| (ext, cnt, size))
             .collect(),
         issues: merged.issues,
+        tree,
         cancelled: cancel.load(Ordering::Acquire),
         degraded: merged.degraded,
     }
 }
 
 /// worker 主循环：从队列取目录，处理，把子目录入队。
+#[allow(clippy::too_many_arguments)]
 fn worker_loop(
-    queue: &Arc<Mutex<Vec<PathBuf>>>,
+    queue: &Arc<Mutex<Vec<QueueItem>>>,
     pending: &Arc<AtomicUsize>,
     cond: &Arc<Condvar>,
     counters: &Arc<SharedCounters>,
     cancel: &Arc<AtomicBool>,
     pause: &Arc<AtomicBool>,
+    tree: &Arc<Mutex<TreeBuilder>>,
     cfg: &ScanConfig,
 ) -> LocalStats {
     let mut stats = LocalStats::new(cfg.top_n);
@@ -447,9 +480,20 @@ fn worker_loop(
             }
         };
 
-        let Some(dir) = next else { break };
+        let Some(item) = next else { break };
+        let dir = item.path;
 
-        process_dir(&dir, &mut stats, cfg, queue, pending, cond, cancel);
+        process_dir(
+            &dir,
+            item.system,
+            &mut stats,
+            cfg,
+            queue,
+            pending,
+            cond,
+            cancel,
+            tree,
+        );
 
         // 当前目录处理完毕
         pending.fetch_sub(1, Ordering::AcqRel);
@@ -471,14 +515,17 @@ fn worker_loop(
 }
 
 /// 处理单个目录：枚举条目，文件计入统计，子目录入队。
+#[allow(clippy::too_many_arguments)]
 fn process_dir(
     dir: &Path,
+    system: bool,
     stats: &mut LocalStats,
     cfg: &ScanConfig,
-    queue: &Arc<Mutex<Vec<PathBuf>>>,
+    queue: &Arc<Mutex<Vec<QueueItem>>>,
     pending: &Arc<AtomicUsize>,
     cond: &Arc<Condvar>,
     cancel: &Arc<AtomicBool>,
+    tree: &Arc<Mutex<TreeBuilder>>,
 ) {
     let entries = match std::fs::read_dir(dir) {
         Ok(e) => e,
@@ -487,11 +534,14 @@ fn process_dir(
             stats.record_error(dir, kind, err.to_string());
             // 连续错误过多则标记降级（当前目录已失败，无需额外动作）
             stats.check_degrade();
+            // 读不到的目录也要在树里留个空节点，否则父目录的矩形会缺一块，
+            // 用户看到的是「这个文件夹凭空消失」，比显示 0 更糟
+            lock(tree).insert(dir, 0, 0, system);
             return;
         }
     };
 
-    let mut sub_dirs: Vec<PathBuf> = Vec::new();
+    let mut sub_dirs: Vec<QueueItem> = Vec::new();
     let mut dir_bytes: u64 = 0;
     let mut dir_files: u64 = 0;
 
@@ -529,7 +579,10 @@ fn process_dir(
                 continue;
             }
             stats.dirs += 1;
-            sub_dirs.push(path);
+            sub_dirs.push(QueueItem {
+                path,
+                system: is_hidden_or_system(&entry),
+            });
         } else {
             // 隐藏/系统文件开关：关闭时跳过（A7）
             if !cfg.include_system && is_hidden_or_system(&entry) {
@@ -568,6 +621,9 @@ fn process_dir(
     if dir_files > 0 {
         stats.top_dirs.push(dir.to_path_buf(), dir_bytes, dir_files);
     }
+
+    // 目录树：只记**直属**体积，递归值由 TreeBuilder::finish 自底向上汇总
+    lock(tree).insert(dir, dir_bytes, dir_files, system);
 
     // 子目录入队：先加 pending 再 push，避免被误判为完成
     if !sub_dirs.is_empty() {

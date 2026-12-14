@@ -336,3 +336,73 @@ fn multiple_roots_are_all_scanned() {
     assert_eq!(outcome.progress.files, 2);
     assert_eq!(outcome.progress.bytes, 300);
 }
+
+#[test]
+fn tree_totals_match_scan_totals() {
+    // Treemap 的面积必须与结果页的「总大小」一致，否则图在撒谎
+    let t = TempTree::new("tree_total");
+    t.file("a.bin", 100);
+    t.file("x/b.bin", 200);
+    t.file("x/y/c.bin", 300);
+    t.file("x/y/z/d.bin", 400);
+    t.dir("empty_dir");
+
+    let outcome = start(cfg_for(&t)).unwrap().wait();
+
+    assert_eq!(
+        outcome.tree.total_bytes(),
+        outcome.progress.bytes,
+        "目录树根体积必须等于扫描总字节"
+    );
+    assert_eq!(
+        outcome.tree.node(outcome.tree.root()).unwrap().total_files,
+        outcome.progress.files,
+        "目录树文件数必须等于扫描总文件数"
+    );
+}
+
+#[test]
+fn tree_children_cover_parent_size() {
+    let t = TempTree::new("tree_children");
+    t.file("a/1.bin", 100);
+    t.file("a/2.bin", 200);
+    t.file("b/3.bin", 300);
+    t.file("root.bin", 50);
+
+    let outcome = start(cfg_for(&t)).unwrap().wait();
+    let tree = &outcome.tree;
+    // 根节点 = 合成根 → 扫描根
+    let scan_root = tree.children(tree.root())[0];
+    let node = tree.node(scan_root).expect("应有扫描根节点");
+
+    let child_sum: u64 = tree
+        .children(scan_root)
+        .iter()
+        .filter_map(|i| tree.node(*i))
+        .map(|n| n.total_bytes)
+        .sum();
+
+    assert_eq!(
+        child_sum + node.direct_bytes,
+        node.total_bytes,
+        "子矩形面积之和 + 直属文件 必须等于父矩形"
+    );
+    assert_eq!(node.direct_bytes, 50, "根目录直属文件应为 root.bin");
+}
+
+#[test]
+fn tree_records_system_directory_flag() {
+    let t = TempTree::new("tree_system");
+    t.file("normal/a.bin", 10);
+    let outcome = start(cfg_for(&t)).unwrap().wait();
+    let tree = &outcome.tree;
+    let scan_root = tree.children(tree.root())[0];
+
+    let normal = tree
+        .children(scan_root)
+        .iter()
+        .map(|i| tree.node(*i).unwrap())
+        .find(|n| n.name == "normal")
+        .expect("应有 normal 节点");
+    assert!(!normal.system, "普通目录不应标记为系统目录");
+}

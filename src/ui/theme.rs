@@ -55,6 +55,16 @@ pub fn apply(cx: &mut App) {
         // （不能用 accent：shadcn 语义下它是浅色高亮背景，白底不可见）
         theme.chart_2 = primary;
 
+        // Treemap 分类色（tokens.md `chart_1..chart_7`）。
+        //
+        // 约束是「面积色低饱和」：视图层统一用 `opacity(0.22)` 作填充、本色作描边，
+        // 因此这里给的是**本色**而非最终色。chart_2 不在此重复设置 ——
+        // 它同时是容量条正常档的颜色，改了会让总览页的进度条变味。
+        theme.chart_1 = rgb(0x6C8EC7).into(); // 蓝
+        theme.chart_3 = rgb(0x5FA08C).into(); // 青绿
+        theme.chart_4 = rgb(0x8B7EC8).into(); // 紫
+        theme.chart_5 = rgb(0xC08A4A).into(); // 赭
+
         // 语义色
         theme.warning = rgb(0xD97706).into();
         theme.danger = rgb(0xDC2626).into();

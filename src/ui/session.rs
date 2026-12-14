@@ -11,6 +11,7 @@
 
 use std::path::PathBuf;
 
+use crate::core::analyze::SpaceTree;
 use crate::core::scan::{
     self, EntryRank, RankTab, ScanConfig, ScanHandle, ScanOutcome, ScanProgress, pick_ranks,
 };
@@ -49,6 +50,15 @@ pub struct Session {
     pub top_n: usize,
     /// 是否包含系统/隐藏文件（A7，与删除权限解耦）
     pub include_system: bool,
+
+    // ---- 空间下钻（1.9） ----
+    /// 下钻路径：从合成根（恒为 0）到当前目录的节点索引链。
+    ///
+    /// 存索引链而非路径，是因为树本身在 `outcome` 里，索引是稳定的；
+    /// 存 `PathBuf` 就要在每次点击时重新在树里查找，还得处理路径大小写差异。
+    pub treemap_path: Vec<u32>,
+    /// 当前选中的矩形（信息卡内容来源）
+    pub treemap_selected: Option<u32>,
 }
 
 impl Session {
@@ -64,6 +74,8 @@ impl Session {
             tab: RankTab::Files,
             top_n: 100,
             include_system: true,
+            treemap_path: vec![0],
+            treemap_selected: None,
         }
     }
 
@@ -98,6 +110,9 @@ impl Session {
                 self.scan_root = Some(root);
                 self.progress = None;
                 self.outcome = None;
+                // 新扫描的树是另一棵，旧索引链没有意义
+                self.treemap_path = vec![0];
+                self.treemap_selected = None;
                 Ok(())
             }
             Err(e) => {
@@ -129,6 +144,21 @@ impl Session {
         };
         self.outcome = Some(handle.wait());
         self.phase = Phase::Done;
+
+        // 扫描完成即下钻进扫描根。
+        //
+        // 停在合成根（节点 0）只会看到一个"自己"的矩形 —— 合成根下面是扫描根，
+        // 而扫描根下面是真实子目录，用户想看的是后者。多根扫描时合成根才有意义，
+        // 那种场景靠「上一级」退回。
+        let first_root = self
+            .outcome
+            .as_ref()
+            .and_then(|o| o.tree.children(0).first().copied());
+        self.treemap_path = match first_root {
+            Some(i) => vec![0, i],
+            None => vec![0],
+        };
+        self.treemap_selected = None;
         true
     }
 
@@ -175,6 +205,69 @@ impl Session {
     /// 当前应展示的榜单数据。
     pub fn ranks(&self) -> &[EntryRank] {
         pick_ranks(self.outcome.as_ref(), self.tab)
+    }
+
+    // ---- 空间下钻（A3） ----
+
+    /// 可用的目录树；未扫描或树为空时返回 `None`。
+    pub fn tree(&self) -> Option<&SpaceTree> {
+        self.outcome
+            .as_ref()
+            .map(|o| &o.tree)
+            .filter(|t| !t.is_empty())
+    }
+
+    /// 当前下钻到的节点。索引失效（换了扫描结果）时逐级回退到根。
+    pub fn treemap_current(&self) -> u32 {
+        let Some(tree) = self.tree() else {
+            return 0;
+        };
+        self.treemap_path
+            .iter()
+            .rev()
+            .copied()
+            .find(|i| tree.node(*i).is_some())
+            .unwrap_or(tree.root())
+    }
+
+    /// 单击矩形：未选中则选中；已选中则下钻一层（T4 交互约定）。
+    pub fn treemap_click(&mut self, idx: u32) {
+        if self.treemap_selected == Some(idx) {
+            self.treemap_drill(idx);
+        } else {
+            self.treemap_selected = Some(idx);
+        }
+    }
+
+    /// 下钻到指定节点。已经在该层时不重复入栈。
+    pub fn treemap_drill(&mut self, idx: u32) {
+        if self.treemap_current() == idx {
+            return;
+        }
+        // 只接受当前节点的子节点，避免索引漂移后进入不相关的分支
+        let Some(tree) = self.tree() else { return };
+        if !tree.children(self.treemap_current()).contains(&idx) {
+            return;
+        }
+        self.treemap_path.push(idx);
+        self.treemap_selected = None;
+    }
+
+    /// 面包屑回退：保留前 `depth` 层（至少保留根）。
+    pub fn treemap_up_to(&mut self, depth: usize) {
+        let len = depth.max(1);
+        if len < self.treemap_path.len() {
+            self.treemap_path.truncate(len);
+        }
+        self.treemap_selected = None;
+    }
+
+    /// 返回上一级（Esc / 「上一级」按钮）。
+    pub fn treemap_up(&mut self) {
+        if self.treemap_path.len() > 1 {
+            self.treemap_path.pop();
+        }
+        self.treemap_selected = None;
     }
 
     /// 扫描根目录的可读名（结果页标题、提示文案用）。

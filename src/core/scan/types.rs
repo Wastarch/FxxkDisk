@@ -281,6 +281,11 @@ pub struct ScanOutcome {
     pub by_extension: Vec<(String, u64, u64)>,
     /// 失败记录（可能被截断，只保留前若干条供展示）
     pub issues: Vec<ScanIssue>,
+    /// 目录体积树（Treemap 数据底座，M1 1.9）。
+    ///
+    /// 有界：只保留前几层 + 节点数上限，超出部分折算进祖先，
+    /// 但体积守恒 —— 树的根体积恒等于 `progress.bytes`。
+    pub tree: crate::core::analyze::SpaceTree,
     /// 是否因取消而提前结束
     pub cancelled: bool,
     /// 是否因错误过多而降级
