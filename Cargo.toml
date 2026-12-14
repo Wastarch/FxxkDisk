@@ -1,0 +1,31 @@
+[package]
+name = "FxxkDisk"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+gpui-kit = "0.13.0"
+
+# 包名保留产品名 FxxkDisk，crate 名按 Rust 规范使用 snake_case
+[lib]
+name = "fxxk_disk"
+path = "src/lib.rs"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.60", features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_WindowsProgramming",
+] }
+
+# 只优化框架依赖，应用自身代码保持 debug 以便调试。
+# 不加入 gpui-pre-macros 这类 proc-macro crate —— 它们只在编译期运行，
+# 优化它们只会拉长编译时间。
+[profile.dev.package]
+gpui-pre = { opt-level = 3 }
+gpui-component = { opt-level = 3 }
+gpui-kit = { opt-level = 3 }
+gpui-kit-assets = { opt-level = 3 }
+gpui-pre-platform = { opt-level = 3 }
+taffy = { opt-level = 3 }
+ttf-parser = { opt-level = 3 }
