@@ -2,6 +2,9 @@
 name = "FxxkDisk"
 version = "0.1.0"
 edition = "2024"
+# 有多个 bin 时（src/main.rs + src/bin/scan_verify.rs），
+# cargo run 需要知道默认跑哪个。主程序是 GUI，验收工具按需显式指定。
+default-run = "FxxkDisk"
 
 [dependencies]
 gpui-kit = "0.13.0"
