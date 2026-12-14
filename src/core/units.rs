@@ -107,7 +107,10 @@ mod tests {
     fn fractional_values_trim_trailing_zeros() {
         assert_eq!(format_size(1536, Base::Binary), "1.5 KiB");
         // 1.25 GiB 应保留两位有效小数
-        assert_eq!(format_size(1024 * 1024 * 1024 + 256 * 1024 * 1024, Base::Binary), "1.25 GiB");
+        assert_eq!(
+            format_size(1024 * 1024 * 1024 + 256 * 1024 * 1024, Base::Binary),
+            "1.25 GiB"
+        );
         // 恰好整值不应输出 "2.00"
         assert_eq!(format_size(2 * 1024 * 1024, Base::Binary), "2 MiB");
     }

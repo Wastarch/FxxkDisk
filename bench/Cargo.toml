@@ -1,0 +1,20 @@
+[package]
+name = "bench"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# 独立于主 crate，避免把生成/基准代码打进发布产物
+[workspace]
+
+[dependencies]
+walkdir = "2"
+
+[target.'cfg(windows)'.dependencies]
+# 用于 FSCTL_SET_SPARSE：标记文件为稀疏，set_len 时才不真正分配簇
+windows-sys = { version = "0.60", features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Ioctl",
+    "Win32_System_IO",
+] }

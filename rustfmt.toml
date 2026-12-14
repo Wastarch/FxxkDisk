@@ -1,0 +1,7 @@
+# 只使用 stable 通道支持的选项。
+# imports_granularity / group_imports 等属于 nightly-only，在 stable 上会打印
+# 警告并污染 CI 输出，故不启用。
+edition = "2024"
+max_width = 100
+use_field_init_shorthand = true
+use_try_shorthand = true
