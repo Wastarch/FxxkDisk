@@ -15,9 +15,14 @@
 
 use std::time::Duration;
 
+use gpui_kit::assets::IconName;
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::checkbox::Checkbox;
+use gpui_kit::component::empty::{
+    Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyMediaVariant, EmptyTitle,
+};
+use gpui_kit::component::Icon;
 use gpui_kit::*;
 
 use crate::core::scan::{
@@ -58,9 +63,9 @@ pub struct ScanView {
     progress: Option<ScanProgress>,
     /// 扫描结果
     outcome: Option<ScanOutcome>,
+    /// 本次扫描的根路径（结果页标题与「重新扫描」用，R1 已确认交互）
+    scan_root: Option<std::path::PathBuf>,
 
-    /// 当前选中的扫描目标
-    selected: Option<usize>,
     /// 榜单切换
     tab: RankTab,
     /// Top N 容量
@@ -73,7 +78,7 @@ pub struct ScanView {
 }
 
 impl ScanView {
-    /// 创建视图。`auto_scan` 为 Some 时，加载完分区后立即开始扫描该路径
+    /// 创建视图。`auto_scan` 为 Some 时，启动后立即扫描该路径
     /// （用于 CLI 快速启动与自动化验证，免去人工点击）。
     pub fn new_with_auto_scan(
         window: &mut Window,
@@ -82,14 +87,6 @@ impl ScanView {
     ) -> Self {
         let mut view = Self::new(window, cx);
         if let Some(path) = auto_scan {
-            // 选中包含该路径的分区（若匹配），然后启动扫描
-            if let Some(idx) = view
-                .volumes
-                .iter()
-                .position(|v| path.starts_with(std::path::Path::new(&v.mount_point)))
-            {
-                view.selected = Some(idx);
-            }
             view.start_scan_path(path, cx);
         }
         view
@@ -103,7 +100,7 @@ impl ScanView {
             handle: None,
             progress: None,
             outcome: None,
-            selected: None,
+            scan_root: None,
             tab: RankTab::Files,
             top_n: 100,
             include_system: true,
@@ -121,15 +118,6 @@ impl ScanView {
         let provider = WinVolumeProvider::new();
         match provider.list_volumes() {
             Ok(vols) => {
-                // 默认选中有最多可用空间的本地盘：用户最可能想清理它
-                self.selected = vols
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, v)| v.kind == crate::platform::VolumeKind::Fixed)
-                    .max_by_key(|(_, v)| v.free_bytes)
-                    .map(|(i, _)| i)
-                    .or(if vols.is_empty() { None } else { Some(0) });
-
                 self.volumes = vols;
                 self.volume_error = None;
             }
@@ -141,20 +129,10 @@ impl ScanView {
         cx.notify();
     }
 
-    /// 启动扫描（扫描当前选中的分区）。
-    fn start_scan(&mut self, cx: &mut Context<Self>) {
-        let Some(idx) = self.selected else { return };
-        let Some(vol) = self.volumes.get(idx) else {
-            return;
-        };
-        let root = std::path::PathBuf::from(&vol.mount_point);
-        self.start_scan_path(root, cx);
-    }
-
-    /// 启动扫描指定路径。
+    /// 启动扫描指定路径（R1 已确认：单击盘符卡片即扫描，不再走「选中→按钮」两步）。
     fn start_scan_path(&mut self, root: std::path::PathBuf, cx: &mut Context<Self>) {
         let cfg = ScanConfig {
-            roots: vec![root],
+            roots: vec![root.clone()],
             threads: 8,
             top_n: self.top_n,
             include_system: self.include_system,
@@ -165,6 +143,7 @@ impl ScanView {
             Ok(handle) => {
                 self.handle = Some(handle);
                 self.phase = Phase::Running;
+                self.scan_root = Some(root);
                 self.progress = None;
                 self.outcome = None;
                 self.spawn_poll(cx);
@@ -361,17 +340,9 @@ impl ScanView {
                                     this.cancel_scan(cx);
                                 })),
                         )
-                    })
-                    .when(!is_running, |d| {
-                        d.child(
-                            Button::new("scan")
-                                .primary()
-                                .label("开始扫描")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.start_scan(cx);
-                                })),
-                        )
                     }),
+                    // 顶栏不再放「开始扫描」：R1 确认后扫描入口统一为单击盘符卡片，
+                    // 顶栏按钮在无选中目标时无从下手，属误导性控件。
             )
     }
 
@@ -460,30 +431,26 @@ impl ScanView {
     ) -> impl IntoElement {
         let used = vol.used_bytes();
         let percent = vol.usage_percent();
-        let selected = self.selected == Some(idx);
         let theme = cx.theme();
         // 文字单独取色：浅色主题下 accent 直接作文字对比度不够
         let text_color = usage_text_color(percent, theme.warning, theme.danger, theme.foreground);
 
-        // 选中/hover 不能用 theme.accent：shadcn 语义下它是浅色高亮背景，
+        // R1 已确认：**单击卡片即开始扫描该盘**，无「选中→按钮」两步。
+        // 视觉上用 hover 主色边框提示可点击（选中态随两步交互一并移除）。
+        // 边框不能用 theme.accent：shadcn 语义下它是浅色高亮背景，
         // Default Light 为 neutral-100 近白色，边框几乎不可见（capacity.rs 有同样踩坑记录）。
-        // 改用 chart_2（实测浅色下可见），选中态额外叠一层淡底色与 hover 区分。
         div()
             .id(("vol", idx))
             .p_4()
             .rounded_lg()
             .border_1()
-            .border_color(if selected { theme.chart_2 } else { border })
-            .bg(if selected {
-                theme.chart_2.opacity(0.06)
-            } else {
-                transparent_black()
-            })
+            .border_color(border)
+            .bg(theme.popover)
             .cursor_pointer()
-            .hover(|d| d.border_color(theme.chart_2))
+            .hover(|d| d.border_color(theme.primary))
             .on_click(cx.listener(move |this, _, _, cx| {
-                this.selected = Some(idx);
-                cx.notify();
+                let root = std::path::PathBuf::from(&this.volumes[idx].mount_point);
+                this.start_scan_path(root, cx);
             }))
             .child(
                 div()
@@ -564,6 +531,7 @@ impl ScanView {
         // 主题色在使用前取出：闭包内不能再借用 cx
         let danger = cx.theme().danger;
         let muted = cx.theme().muted_foreground;
+        let mono_family = cx.theme().mono_font_family.to_string();
 
         div()
             .flex()
@@ -605,12 +573,12 @@ impl ScanView {
                                 .grid()
                                 .grid_cols(4)
                                 .gap_4()
-                                .child(stat_block("已扫描文件", &format_count(files)))
+                                .child(stat_block("已扫描文件", &format_count(files), &mono_family))
                                 // 目录在"发现并入队"时即计数，此时尚未处理，
                     // 因此标签用"已发现"而非"已扫描"，避免误导
-                    .child(stat_block("已发现目录", &format_count(dirs)))
-                                .child(stat_block("累计大小", &format_size(bytes, Base::Decimal)))
-                                .child(stat_block("耗时", &format!("{elapsed:.1}s"))),
+                    .child(stat_block("已发现目录", &format_count(dirs), &mono_family))
+                                .child(stat_block("累计大小", &format_size(bytes, Base::Decimal), &mono_family))
+                                .child(stat_block("耗时", &format!("{elapsed:.1}s"), &mono_family)),
                         )
                         .child(div().text_sm().child(format!("速度：{rate:.0} 文件/秒")))
                         .when(denied > 0 || io_err > 0, |d| {
@@ -644,6 +612,20 @@ impl ScanView {
         let p = &o.progress;
         let ranks = self.current_ranks();
         let tab = self.tab;
+        // 路径/数字一律等宽（tokens.md font.mono；mono 字体族来自主题，不硬编码）
+        let mono_family = cx.theme().mono_font_family.to_string();
+
+        // R1 空结果态：文件与目录榜单都为空时，不允许只渲染空表格，
+        // 必须给出「点击扫描」明确指引（page-templates.md 第 4 节）。
+        if o.top_files.is_empty() && o.top_dirs.is_empty() {
+            return self.render_empty_result(cx).into_any_element();
+        }
+
+        let root_label = self
+            .scan_root
+            .as_ref()
+            .map(|r| r.display().to_string())
+            .unwrap_or_else(|| "未知路径".to_string());
 
         div()
             .flex().flex_col()
@@ -651,28 +633,50 @@ impl ScanView {
             .gap_4()
             .size_full()
             .child(
-                // 汇总行
+                // 标题行：扫描根路径 + 常驻操作（设计稿第 2 帧）
                 div()
                     .flex()
                     .items_center()
                     .justify_between()
                     .child(
                         div()
-                            .flex()
-                            .gap_6()
-                            .child(stat_block("文件", &format_count(p.files)))
-                            .child(stat_block("目录", &format_count(p.dirs)))
-                            .child(stat_block("总大小", &format_size(p.bytes, Base::Decimal)))
-                            .child(stat_block("耗时", &format!("{:.2}s", p.elapsed.as_secs_f64())))
-                            .child(stat_block("内存友好", "Top N 堆")),
+                            .text_base()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(format!("「{root_label}」的扫描结果")),
                     )
                     .child(
-                        Button::new("back")
-                            .label("重新选择")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.reset(cx);
-                            })),
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                Button::new("rescan")
+                                    .primary()
+                                    .label("重新扫描")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if let Some(root) = this.scan_root.clone() {
+                                            this.start_scan_path(root, cx);
+                                        }
+                                    })),
+                            )
+                            .child(
+                                Button::new("back")
+                                    .label("返回分区列表")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.reset(cx);
+                                    })),
+                            ),
                     ),
+            )
+            .child(
+                // 统计块：文件 / 目录 / 总大小 / 耗时（等宽数字，设计稿第 2 帧）
+                div()
+                    .flex()
+                    .gap_6()
+                    .child(stat_block("文件", &format_count(p.files), &mono_family))
+                    .child(stat_block("目录", &format_count(p.dirs), &mono_family))
+                    .child(stat_block("总大小", &format_size(p.bytes, Base::Decimal), &mono_family))
+                    .child(stat_block("耗时", &format!("{:.2}s", p.elapsed.as_secs_f64()), &mono_family)),
             )
             .when(p.denied > 0 || p.io_errors > 0, |d| {
                 d.child(
@@ -721,6 +725,7 @@ impl ScanView {
                     .rounded_md()
                     .border_1()
                     .border_color(border)
+                    .bg(theme.popover)
                     .child(
                         div()
                             .flex().flex_col()
@@ -754,6 +759,7 @@ impl ScanView {
                                             .px_3()
                                             .py_1p5()
                                             .text_sm()
+                                            .font_family(mono_family.clone())
                                             .border_b_1()
                                             .border_color(border.opacity(0.4))
                                             .child(div().w(px(56.0)).text_color(muted).child(format!("{}", i + 1)))
@@ -768,6 +774,77 @@ impl ScanView {
                     ),
             )
             .into_any_element()
+    }
+
+    /// 空结果态（R1 已确认）：文件与目录榜单均为空时，
+    /// 必须给出「点击扫描」明确指引，禁止只渲染空表格（设计稿第 3 帧）。
+    fn render_empty_result(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let muted = theme.muted_foreground;
+        let root_label = self
+            .scan_root
+            .as_ref()
+            .map(|r| r.display().to_string())
+            .unwrap_or_else(|| "该盘符".to_string());
+
+        div()
+            .flex()
+            .flex_col()
+            .p_6()
+            .gap_4()
+            .size_full()
+            .child(
+                // 空态下没有可重扫的数据差异，保留「返回分区列表」出口即可
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_base()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(format!("「{root_label}」的扫描结果")),
+                    )
+                    .child(
+                        Button::new("empty-back")
+                            .label("返回分区列表")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.reset(cx);
+                            })),
+                    ),
+            )
+            .child(
+                Empty::new()
+                    .header(
+                        EmptyHeader::new()
+                            .media(
+                                EmptyMedia::new()
+                                    .with_variant(EmptyMediaVariant::Icon)
+                                    .child(Icon::new(IconName::SearchX).text_color(muted)),
+                            )
+                            .title(EmptyTitle::new().child("未扫描到任何结果"))
+                            .description(EmptyDescription::new().child(format!(
+                                "「{root_label}」没有可展示的文件或目录条目（可能为空盘，或全部条目被排除规则过滤）"
+                            ))),
+                    )
+                    // Empty 的直接子元素排在 header/content 之后：主操作 + 补充提示
+                    .child(
+                        Button::new("empty-scan")
+                            .primary()
+                            .label("点击扫描")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(root) = this.scan_root.clone() {
+                                    this.start_scan_path(root, cx);
+                                }
+                            })),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(muted)
+                            .child(format!("点击后将重新扫描 {root_label} 并刷新结果")),
+                    ),
+            )
     }
 
     fn render_error(&self, msg: &str, cx: &mut Context<Self>) -> impl IntoElement {
@@ -793,8 +870,8 @@ impl ScanView {
     }
 }
 
-/// 小统计块：上面标签，下面数值。
-fn stat_block(label: &str, value: &str) -> impl IntoElement {
+/// 小统计块：上面标签，下面数值（数值等宽字体，tokens.md font.mono 约定）。
+fn stat_block(label: &str, value: &str, mono_family: &str) -> impl IntoElement {
     div()
         .flex()
         .flex_col()
@@ -804,6 +881,7 @@ fn stat_block(label: &str, value: &str) -> impl IntoElement {
             div()
                 .text_base()
                 .font_weight(FontWeight::MEDIUM)
+                .font_family(mono_family.to_string())
                 .child(value.to_string()),
         )
 }
