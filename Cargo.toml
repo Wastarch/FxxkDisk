@@ -16,6 +16,8 @@ windows-sys = { version = "0.60", features = [
     "Win32_Foundation",
     "Win32_Storage_FileSystem",
     "Win32_System_WindowsProgramming",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Threading",
 ] }
 
 # 只优化框架依赖，应用自身代码保持 debug 以便调试。

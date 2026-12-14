@@ -1,36 +1,30 @@
 //! FxxkDisk —— 硬盘空间查看与清理工具
 //!
-//! M0 阶段：验证工具链、窗口、主题 token 与组件库。
+//! 入口只负责：启动应用、初始化组件层、打开主窗口。
+//! 业务逻辑在 `core`，界面在 `ui`。
 
-use gpui_kit::component::ActiveTheme as _;
-use gpui_kit::component::label::Label;
+use std::path::PathBuf;
+
+use fxxk_disk::ui::views::scan::ScanView;
 use gpui_kit::*;
 
-struct AppView;
-
-impl Render for AppView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .flex()
-            .flex_col()
-            .size_full()
-            .items_center()
-            .justify_center()
-            .gap_2()
-            .bg(cx.theme().background)
-            .text_color(cx.theme().foreground)
-            .child(Label::new("FxxkDisk"))
-            .child(Label::new("M0 · 环境验证通过"))
-    }
-}
-
 fn main() {
-    application().with_assets(assets::Assets).run(|cx| {
+    // 支持 `--scan <路径>`：启动后立即扫描该路径。
+    // 这一是为了自动化验证省去人工点击，二是 G4 命令行能力的第一步。
+    let auto_scan: Option<PathBuf> = {
+        let args: Vec<String> = std::env::args().skip(1).collect();
+        args.windows(2)
+            .find(|w| w[0] == "--scan")
+            .map(|w| PathBuf::from(&w[1]))
+    };
+
+    application().with_assets(assets::Assets).run(move |cx| {
         init(cx);
 
-        open_window(WindowOptions::default(), cx, |window, cx| {
-            window.set_window_title("FxxkDisk");
-            cx.new(|_| AppView)
+        open_window(WindowOptions::default(), cx, move |window, cx| {
+            window.set_window_title("FxxkDisk · 磁盘空间管理");
+            window.resize(size(px(1000.0), px(700.0)));
+            cx.new(|cx| ScanView::new_with_auto_scan(window, cx, auto_scan.clone()))
         })
         .detach_and_log_err(cx);
     });
