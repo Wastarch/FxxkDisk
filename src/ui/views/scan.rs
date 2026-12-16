@@ -329,7 +329,13 @@ fn result(session: &Session, cx: &mut Context<AppShell>) -> AnyElement {
                         .on_click(cx.listener(|shell, _, _, cx| shell.set_tab(RankTab::Dirs, cx))),
                 ),
         )
-        .child(rank_table(ranks, tab, &mono_family, cx.theme()))
+        .child(rank_table(
+            "scan-ranks",
+            ranks,
+            tab,
+            &mono_family,
+            cx.theme(),
+        ))
         .into_any_element()
 }
 

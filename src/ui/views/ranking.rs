@@ -103,7 +103,13 @@ pub fn render(session: &Session, cx: &mut Context<AppShell>) -> AnyElement {
                     &mono_family,
                 )),
         )
-        .child(rank_table(ranks, tab, &mono_family, cx.theme()))
+        .child(rank_table(
+            "ranking-ranks",
+            ranks,
+            tab,
+            &mono_family,
+            cx.theme(),
+        ))
         .into_any_element()
 }
 

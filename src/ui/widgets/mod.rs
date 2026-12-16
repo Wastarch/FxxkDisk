@@ -5,6 +5,7 @@
 pub mod capacity;
 pub mod element_ext;
 pub mod rank_table;
+pub mod row_actions;
 pub mod stat;
 
 pub use capacity::{

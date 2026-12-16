@@ -94,3 +94,18 @@ pub fn open_dir(path: &std::path::Path) -> Result<(), String> {
         Err("当前平台暂不支持打开目录".to_string())
     }
 }
+
+/// 在文件管理器中定位并选中文件或目录（对应功能点 E6）。
+///
+/// 业务层只调这个函数，不出现 `cfg(windows)` 分支。
+pub fn reveal(path: &std::path::Path) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        windows::shell::reveal(path)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        Err("当前平台暂不支持在文件管理器中定位路径".to_string())
+    }
+}
