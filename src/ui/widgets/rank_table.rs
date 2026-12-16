@@ -60,96 +60,110 @@ pub fn rank_table(
         .child(div().flex_1().child("路径"))
         .child(div().w(px(COL_ACTIONS)));
 
-    let rows = div().flex_1().min_h_0().overflow_hidden().child(
-        div()
-            .id(format!("{id}-scroll"))
-            .overflow_y_scroll()
-            .when(ranks.is_empty(), |d| {
-                d.child(
-                    div()
-                        .px_3()
-                        .py_4()
-                        .text_sm()
-                        .text_color(muted)
-                        .child("暂无条目"),
-                )
-            })
-            .children(ranks.iter().enumerate().map(|(i, e)| {
-                let size = format_size(e.size, Base::Decimal);
-                let count = e.file_count;
-                let path = e.path.display().to_string();
-                let path_for_menu = e.path.clone();
-                let path_for_open = e.path.clone();
-                let path_for_copy = path.clone();
-                let is_dir = e.is_dir();
-                let hover_group = format!("{id}-row-{i}");
-                let open_id = format!("{id}-row-{i}-open");
-                let copy_id = format!("{id}-row-{i}-copy");
-
-                div()
-                    .id((id, i))
-                    .flex()
-                    .items_center()
-                    .px_3()
-                    .py_1p5()
-                    .text_sm()
-                    .font_family(mono.to_string())
-                    .border_b_1()
-                    .border_color(border.opacity(0.4))
-                    .group(hover_group.clone())
-                    .hover(move |d| d.bg(hover_bg))
-                    .child(
+    // 滚动约束必须落在这两层上，缺一不可（实机 200 行复现）：
+    // - 外层 `rows` 必须是 flex 列容器，否则它按普通块布局把唯一子元素撑成全部行高
+    //   （`flex_1` 在块布局里不生效）；
+    // - 滚动容器必须自己 `flex_1 + min_h_0` 才能被压到可视高度，否则
+    //   `scroll_max = 内容高 + padding - bounds 高 = 0`，滚轮算不出可滚动距离，
+    //   列表被外层 `overflow_hidden` 裁掉后完全滚不动。
+    let rows = div()
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_h_0()
+        .overflow_hidden()
+        .child(
+            div()
+                .id(format!("{id}-scroll"))
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .when(ranks.is_empty(), |d| {
+                    d.child(
                         div()
-                            .w(px(COL_INDEX))
+                            .px_3()
+                            .py_4()
+                            .text_sm()
                             .text_color(muted)
-                            .child(format!("{}", i + 1)),
+                            .child("暂无条目"),
                     )
-                    .child(div().w(px(COL_SIZE)).child(size))
-                    .when(tab == RankTab::Dirs, |d| {
-                        d.child(
+                })
+                .children(ranks.iter().enumerate().map(|(i, e)| {
+                    let size = format_size(e.size, Base::Decimal);
+                    let count = e.file_count;
+                    let path = e.path.display().to_string();
+                    let path_for_menu = e.path.clone();
+                    let path_for_open = e.path.clone();
+                    let path_for_copy = path.clone();
+                    let is_dir = e.is_dir();
+                    let hover_group = format!("{id}-row-{i}");
+                    let open_id = format!("{id}-row-{i}-open");
+                    let copy_id = format!("{id}-row-{i}-copy");
+
+                    div()
+                        .id((id, i))
+                        .flex()
+                        .items_center()
+                        .px_3()
+                        .py_1p5()
+                        .text_sm()
+                        .font_family(mono.to_string())
+                        .border_b_1()
+                        .border_color(border.opacity(0.4))
+                        .group(hover_group.clone())
+                        .hover(move |d| d.bg(hover_bg))
+                        .child(
                             div()
-                                .w(px(COL_COUNT))
+                                .w(px(COL_INDEX))
                                 .text_color(muted)
-                                .child(format_count(count)),
+                                .child(format!("{}", i + 1)),
                         )
-                    })
-                    .child(div().flex_1().min_w_0().overflow_hidden().child(path))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_shrink_0()
-                            .items_center()
-                            .justify_end()
-                            .gap_0p5()
-                            .w(px(COL_ACTIONS))
-                            .invisible()
-                            .group_hover(hover_group, |d| d.visible())
-                            .child(
-                                Button::new(open_id)
-                                    .icon(IconName::FolderOpen)
-                                    .ghost()
-                                    .with_size(px(ACTION_SIZE))
-                                    .tooltip("打开所在位置")
-                                    .accessibility_label("打开所在位置")
-                                    .on_click(move |_, _, _| {
-                                        row_actions::open_location(&path_for_open, is_dir)
-                                    }),
+                        .child(div().w(px(COL_SIZE)).child(size))
+                        .when(tab == RankTab::Dirs, |d| {
+                            d.child(
+                                div()
+                                    .w(px(COL_COUNT))
+                                    .text_color(muted)
+                                    .child(format_count(count)),
                             )
-                            .child(
-                                Button::new(copy_id)
-                                    .icon(IconName::Copy)
-                                    .ghost()
-                                    .with_size(px(ACTION_SIZE))
-                                    .tooltip("复制路径")
-                                    .accessibility_label("复制路径")
-                                    .on_click(move |_, _, cx| {
-                                        row_actions::copy_path(&path_for_copy, cx)
-                                    }),
-                            ),
-                    )
-                    .context_menu(row_actions::context_menu(path_for_menu, is_dir))
-            })),
-    );
+                        })
+                        .child(div().flex_1().min_w_0().overflow_hidden().child(path))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_shrink_0()
+                                .items_center()
+                                .justify_end()
+                                .gap_0p5()
+                                .w(px(COL_ACTIONS))
+                                .invisible()
+                                .group_hover(hover_group, |d| d.visible())
+                                .child(
+                                    Button::new(open_id)
+                                        .icon(IconName::FolderOpen)
+                                        .ghost()
+                                        .with_size(px(ACTION_SIZE))
+                                        .tooltip("打开所在位置")
+                                        .accessibility_label("打开所在位置")
+                                        .on_click(move |_, _, _| {
+                                            row_actions::open_location(&path_for_open, is_dir)
+                                        }),
+                                )
+                                .child(
+                                    Button::new(copy_id)
+                                        .icon(IconName::Copy)
+                                        .ghost()
+                                        .with_size(px(ACTION_SIZE))
+                                        .tooltip("复制路径")
+                                        .accessibility_label("复制路径")
+                                        .on_click(move |_, _, cx| {
+                                            row_actions::copy_path(&path_for_copy, cx)
+                                        }),
+                                ),
+                        )
+                        .context_menu(row_actions::context_menu(path_for_menu, is_dir))
+                })),
+        );
 
     div()
         .flex()
