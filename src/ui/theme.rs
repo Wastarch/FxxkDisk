@@ -22,6 +22,8 @@
 //!
 //! 字体不在此覆写：Windows 下 `.SystemUIFont`（Segoe UI 栈）与默认等宽
 //! （Consolas 栈）即满足 tokens.md 的 `font.ui` / `font.mono` 要求。
+//! 密度档 U4（2026-12-16）已确认「紧凑偏标准」，具体尺度在 tokens.md 的
+//! `density` 段维护；当前 UI 的 32px 控件 / 14px 正文基线保持不变。
 //! 深色主题（M5/G2）在此文件追加一组 Token 覆写即可，阈值语义不变。
 
 // gpui 类型一律经 gpui_kit 再导出使用（本项目无直接 gpui 依赖）
