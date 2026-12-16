@@ -42,7 +42,19 @@ if ($Tag -eq "") {
     $Tag = Get-Date -Format "yyyyMMdd-HHmmss"
 }
 
-if ($Paths.Count -eq 0) {
+if ($Paths.Count -gt 0) {
+    $expandedPaths = @()
+    foreach ($item in $Paths) {
+        foreach ($part in ($item -split '[,;]')) {
+            $trimmed = $part.Trim().Trim('"').Trim("'")
+            if ($trimmed -ne "") { $expandedPaths += $trimmed }
+        }
+    }
+    if ($expandedPaths.Count -eq 0) {
+        throw "-Paths produced no usable paths"
+    }
+    $Paths = $expandedPaths
+} else {
     $Paths = @(
         "E:/bench/100k",
         "E:/bench/1m",
@@ -104,6 +116,7 @@ if (-not $SummarizeOnly) {
         }
     }
 
+    $ranCount = 0
     foreach ($p in $Paths) {
         if (-not (Test-Path -LiteralPath $p)) {
             Write-Warning "skip missing path: $p"
@@ -127,6 +140,10 @@ if (-not $SummarizeOnly) {
 
         Write-Host "  -> $benchFile"
         Write-Host "  -> $verifyFile"
+        $ranCount += 1
+    }
+    if ($ranCount -eq 0) {
+        throw "no valid paths were benchmarked; check -Paths (use commas or pass once per path)"
     }
 }
 
