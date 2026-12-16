@@ -33,7 +33,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use super::types::{EntryKind, ScanErrorKind, ScanIssue, ScanOutcome, ScanProgress};
-use super::{ScanConfig, ScanHandle, TopN, spawn_handle};
+use super::{ScanBackend, ScanConfig, ScanHandle, TopN, spawn_handle};
 use crate::core::analyze::{SpaceTree, TreeBuilder};
 use crate::core::guard::PathGuard;
 
@@ -59,7 +59,7 @@ struct QueueItem {
 
 /// 启动 Walk 后端。配置校验由门面 `scan::start` 统一完成。
 pub(super) fn start(config: ScanConfig) -> Result<ScanHandle, String> {
-    spawn_handle("fxxk-scan", move |cancel, pause, tx| {
+    spawn_handle("fxxk-scan", ScanBackend::Walk, move |cancel, pause, tx| {
         run_scan(config, cancel, pause, tx)
     })
 }

@@ -93,6 +93,7 @@ struct RunReport {
     elapsed: Duration,
     outcome: ScanOutcome,
     peak_rss_bytes: u64,
+    backend: scan::ScanBackend,
 }
 
 fn main() {
@@ -146,6 +147,7 @@ fn main() {
 fn run_once(cfg: &ScanConfig, show_progress: bool) -> Result<RunReport, String> {
     let started = Instant::now();
     let handle = scan::start(cfg.clone())?;
+    let backend = handle.backend();
 
     // 记录内存峰值：起一个 50ms 采样线程
     let peak_mem = Arc::new(AtomicU64::new(0));
@@ -194,6 +196,7 @@ fn run_once(cfg: &ScanConfig, show_progress: bool) -> Result<RunReport, String> 
         elapsed,
         outcome,
         peak_rss_bytes,
+        backend,
     })
 }
 
@@ -228,6 +231,8 @@ fn print_json(cfg: &Config, reports: &[RunReport]) {
     println!("  \"runs_ms\": [{}],", runs);
     println!("  \"repeat\": {},", cfg.repeat);
     println!("  \"threads\": {},", cfg.threads);
+    println!("  \"backend\": \"{}\",", best.backend.label());
+    println!("  \"tree_bytes\": {},", best.outcome.tree.total_bytes());
     println!("  \"denied\": {},", p.denied);
     println!("  \"io_errors\": {},", p.io_errors);
     println!("  \"issues_kept\": {},", best.outcome.issues.len());
@@ -251,6 +256,7 @@ fn print_report(cfg: &Config, reports: &[RunReport]) {
     println!("\n{:=<58}", "");
     println!("路径: {}", cfg.path.display());
     println!("{:=<58}", "");
+    println!("  后端          {:>12}", best.backend.label());
     println!("  线程数        {:>12}", cfg.threads);
     println!("  文件数        {:>12}", p.files);
     println!("  目录数        {:>12}", p.dirs);

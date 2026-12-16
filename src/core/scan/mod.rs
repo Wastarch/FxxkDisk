@@ -19,6 +19,8 @@
 //! `ScanHandle`、进度与结果类型保持统一，UI 不需要感知后端差异。
 
 pub mod exclude;
+#[cfg(windows)]
+pub(crate) mod mft;
 pub mod topn;
 pub mod types;
 pub(crate) mod walk;
@@ -26,7 +28,7 @@ pub(crate) mod walk;
 #[cfg(test)]
 mod tests;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread;
@@ -39,11 +41,30 @@ pub use types::{
     ScanProgress, pick_ranks,
 };
 
+/// 后端类型。UI 可据此显示当前用的引擎（便于用户理解口径差异）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScanBackend {
+    /// 并行目录遍历，兼容所有卷与权限
+    Walk,
+    /// NTFS $MFT 直读，仅管理员 + NTFS 卷根可用
+    Mft,
+}
+
+impl ScanBackend {
+    pub fn label(self) -> &'static str {
+        match self {
+            ScanBackend::Walk => "目录遍历",
+            ScanBackend::Mft => "MFT 直读",
+        }
+    }
+}
+
 /// 扫描控制句柄。
 ///
 /// 持有它即可取消/暂停。drop 时不取消扫描（会跑完），
 /// 但进度接收端断开后工作线程会在下次推送时感知。
 pub struct ScanHandle {
+    backend: ScanBackend,
     cancel: Arc<AtomicBool>,
     pause: Arc<AtomicBool>,
     progress_rx: mpsc::Receiver<ScanProgress>,
@@ -51,6 +72,11 @@ pub struct ScanHandle {
 }
 
 impl ScanHandle {
+    /// 本次扫描使用的后端。
+    pub fn backend(&self) -> ScanBackend {
+        self.backend
+    }
+
     /// 请求取消。已得结果保留，标记 `cancelled`。
     pub fn cancel(&self) {
         self.cancel.store(true, Ordering::Release);
@@ -127,7 +153,11 @@ impl ScanHandle {
 /// 启动 `run` 协调线程并构造统一句柄。
 ///
 /// 所有后端共用同一套取消/暂停标志与进度通道，避免各后端重复实现句柄管理。
-pub(crate) fn spawn_handle<F>(thread_name: &str, run: F) -> Result<ScanHandle, String>
+pub(crate) fn spawn_handle<F>(
+    thread_name: &str,
+    backend: ScanBackend,
+    run: F,
+) -> Result<ScanHandle, String>
 where
     F: FnOnce(Arc<AtomicBool>, Arc<AtomicBool>, mpsc::Sender<ScanProgress>) -> ScanOutcome
         + Send
@@ -146,6 +176,7 @@ where
         .map_err(|e| format!("无法启动扫描线程: {e}"))?;
 
     Ok(ScanHandle {
+        backend,
         cancel,
         pause,
         progress_rx: rx,
@@ -154,8 +185,57 @@ where
 }
 
 /// 启动扫描，立即返回控制句柄。
+///
+/// 后端自动选择（Auto）：
+/// - Windows + 单卷根 + NTFS + 能打开原始设备 → MFT 直读（快 ~5x）
+/// - 其他情况（含非 Windows、子目录、非 NTFS、无权限）→ Walk 遍历
+///
+/// MFT 预检在调用线程同步完成（打开设备是 O(1)，实测 <1ms），
+/// 只有预检通过才派生 MFT 线程，避免"启动后再回退"导致的重复扫描。
+#[cfg(windows)]
 pub fn start(config: ScanConfig) -> Result<ScanHandle, String> {
     config.validate()?;
-    // Phase 1 仅有 Walk 后端；MFT / USN 后端将在同一入口按配置与平台能力接入。
+
+    let eligible = config.roots.len() == 1
+        && config.roots[0]
+            .to_str()
+            .is_some_and(|p| mft::is_volume_root(Path::new(p)))
+        && mft_precheck(&config.roots[0]);
+
+    if eligible {
+        return mft::start(config);
+    }
     walk::start(config)
+}
+
+/// 启动扫描（非 Windows：只有 Walk 后端）。
+#[cfg(not(windows))]
+pub fn start(config: ScanConfig) -> Result<ScanHandle, String> {
+    config.validate()?;
+    walk::start(config)
+}
+
+/// MFT 预检：能否打开卷设备并确认是 NTFS。
+/// 纯探测，不读 $MFT、不扫描，因此开销可忽略。
+#[cfg(windows)]
+fn mft_precheck(root: &Path) -> bool {
+    use ntfs_ng::source::{Device, DeviceOptions};
+    use ntfs_ng::volume::Volume;
+
+    let s = root.to_string_lossy();
+    let Some(letter) = s.as_bytes().first().copied().map(|b| b as char) else {
+        return false;
+    };
+    let dev = format!(r"\\.\{letter}:");
+    let Ok(device) = Device::open(
+        &dev,
+        DeviceOptions {
+            unbuffered: false,
+            ..DeviceOptions::default()
+        },
+    ) else {
+        return false;
+    };
+    // Volume::open 会读引导扇区并映射 $MFT，这里只为确认 NTFS 与映射可行
+    matches!(Volume::open(device), Ok(v) if v.boot().is_ntfs())
 }

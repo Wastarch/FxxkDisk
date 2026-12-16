@@ -22,6 +22,9 @@ windows-sys = { version = "0.60", features = [
     "Win32_System_ProcessStatus",
     "Win32_System_Threading",
 ] }
+# MFT 直读后端（Phase 2）：零依赖、#![forbid(unsafe_code)]、并行扫描引擎。
+# 锁定精确版本：0.1.x 仍年轻，避免小版本升级悄悄改变 API/行为。
+ntfs-ng = "=0.1.2"
 
 # 只优化框架依赖，应用自身代码保持 debug 以便调试。
 # 不加入 gpui-pre-macros 这类 proc-macro crate —— 它们只在编译期运行，
