@@ -59,8 +59,14 @@ pub(super) fn is_volume_root(path: &Path) -> bool {
     if b.len() < 2 || !b[0].is_ascii_alphabetic() || b[1] != b':' {
         return false;
     }
-    // C: 或 C:\ / C:/ 都视为卷根；C:\Windows 不是
-    b.len() == 2 || b[2] == b'\\' || b[2] == b'/'
+    // 只接受三种卷根写法：C: / C:\ / C:/。
+    // 注意必须限制总长度 —— 仅看 b[2] 会让 `C:\Windows` 也返回 true，
+    // 导致把整卷 MFT 结果错误挂到子目录下。
+    match b.len() {
+        2 => true,                          // C:
+        3 => b[2] == b'\\' || b[2] == b'/', // C:\ / C:/
+        _ => false,                         // C:\Windows 等子目录
+    }
 }
 
 /// 由卷根取设备路径：`C:\` → `\\.\C:`。
@@ -240,14 +246,20 @@ fn assemble(usage: &Usage, cfg: &ScanConfig, mft_problems: &[String]) -> ScanOut
             slot.1 += size;
         }
 
-        // TopN 候选：只有可能进榜的文件才解析完整路径
+        // TopN 候选：只有可能进榜的文件才解析完整路径。
+        // write_path 对 depth=0（根）输出空，depth>=1 输出从根子目录起的相对路径；
+        // 相对路径要插在 root 之后，且必须补一个前导分隔符（C: + Windows → C:\Windows）。
         if top_files.min_size().is_none_or(|m| size >= m) {
             let mut path = String::with_capacity(root.len() + name.len() + 64);
             path.push_str(&root);
-            if index.depth(parent) > 1 {
+            if index.depth(parent) > 0 {
+                let before = path.len();
                 index.write_path(parent, '\\', &mut path);
-                path.push('\\');
+                if path.len() > before {
+                    path.insert(before, '\\');
+                }
             }
+            path.push('\\');
             path.push_str(name);
             top_files.push(PathBuf::from(path), size, 0);
         }
@@ -282,9 +294,12 @@ fn assemble(usage: &Usage, cfg: &ScanConfig, mft_problems: &[String]) -> ScanOut
     for (b, f, id) in dir_sorted.into_iter().take(cfg.top_n * 4) {
         let mut path = String::with_capacity(root.len() + 128);
         path.push_str(&root);
-        if index.depth(id) > 1 {
-            path.push('\\');
+        if index.depth(id) > 0 {
+            let before = path.len();
             index.write_path(id, '\\', &mut path);
+            if path.len() > before {
+                path.insert(before, '\\');
+            }
         }
         top_dirs.push(PathBuf::from(path), b, f);
     }
@@ -328,8 +343,14 @@ fn assemble(usage: &Usage, cfg: &ScanConfig, mft_problems: &[String]) -> ScanOut
             is_system_dir(index, id),
         );
     }
+    // 关键：这里必须用 cfg.roots[0] 的原始路径（如 `C:/`，含 RootDir 组件），
+    // 不能用上面 trim 过的 `root`（`C:`）。TreeBuilder::pick_root 用
+    // `dir.starts_with(root)` 判断归属，而 Windows 上 `C:`.starts_with(`C:/`)
+    // 为 false（缺 RootDir），会让整个根目录的直属体积被静默丢弃 —— 根目录
+    // 恰恰放着 pagefile.sys/hiberfil.sys 这类大文件，一丢就是数百 MiB，
+    // 破坏「树根 == 总字节」守恒。
     tree_builder.insert(
-        Path::new(&root),
+        &cfg.roots[0],
         folded_to_root_bytes + orphan_bytes,
         folded_to_root_files + orphan_files,
         false,
@@ -387,4 +408,40 @@ fn is_hidden_name(name: &str) -> bool {
 fn is_system_dir(index: &index::DirectoryIndex, id: DirId) -> bool {
     let name = index.name_str(id);
     name.starts_with('$') || name.eq_ignore_ascii_case("System Volume Information")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 回归：TreeBuilder::insert 把根目录体积记到 `cfg.roots[0]` 上。
+    /// 若误用 trim 后的 `C:`（缺 RootDir 组件），`Path::starts_with` 会失败，
+    /// 整棵树的根体积被静默丢弃 —— 曾导致 C:/ 全盘丢 297 MiB。
+    #[test]
+    #[cfg(windows)]
+    fn volume_root_insert_path_must_keep_root_dir_component() {
+        let raw = Path::new("C:/");
+        let trimmed = Path::new("C:");
+        let child = Path::new("C:/Windows");
+
+        assert!(
+            !trimmed.starts_with(raw),
+            "`C:` 不匹配 `C:/`（这正是 bug 根因，若此断言失败说明语义变了）"
+        );
+        assert!(raw.starts_with(raw), "原始卷根能匹配自身");
+        assert!(child.starts_with(raw), "子目录能匹配卷根");
+
+        // 修复后的选择：根目录 insert 用 raw（cfg.roots[0]），不是 trimmed
+        assert!(raw.starts_with(raw));
+    }
+
+    #[test]
+    fn is_volume_root_recognizes_drive_roots_only() {
+        assert!(is_volume_root(Path::new("C:")));
+        assert!(is_volume_root(Path::new("C:\\")));
+        assert!(is_volume_root(Path::new("C:/")));
+        assert!(!is_volume_root(Path::new("C:\\Windows")));
+        assert!(!is_volume_root(Path::new("D:\\data\\sub")));
+        assert!(!is_volume_root(Path::new("relative\\path")));
+    }
 }

@@ -232,7 +232,9 @@ fn print_json(cfg: &Config, reports: &[RunReport]) {
     println!("  \"repeat\": {},", cfg.repeat);
     println!("  \"threads\": {},", cfg.threads);
     println!("  \"backend\": \"{}\",", best.backend.label());
-    println!("  \"tree_bytes\": {},", best.outcome.tree.total_bytes());
+    let tree_bytes = best.outcome.tree.total_bytes();
+    println!("  \"tree_bytes\": {},", tree_bytes);
+    println!("  \"tree_conserved\": {},", tree_bytes == p.bytes);
     println!("  \"denied\": {},", p.denied);
     println!("  \"io_errors\": {},", p.io_errors);
     println!("  \"issues_kept\": {},", best.outcome.issues.len());
