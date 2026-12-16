@@ -172,6 +172,129 @@ impl Default for SpaceTree {
     }
 }
 
+/// 缓存序列化支持（Phase 3A）。
+///
+/// 若干节点字段（`folded_bytes` 等）无法用 `TreeBuilder::insert` 精确还原，
+/// 因此需要逐字段的二进制读写，供 USN 缓存原样保存/恢复。
+///
+/// 格式（全部小端）：
+/// ```text
+/// u32 节点数 N
+/// 重复 N 次：
+///   u32  + name 字节          （末级名 / 根的完整路径）
+///   u8   parent 存在标记      （0=合成根，1=有父）
+///   u32  parent 索引          （标记=0 时为 0，占位）
+///   u32  children 数量 M
+///   u32 × M  children 索引
+///   u64 × 6  direct/folded/total 的 bytes 与 files
+///   u8   system 标记
+/// ```
+impl SpaceTree {
+    /// 序列化为紧凑字节流。
+    pub fn encode(&self) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(64 + self.nodes.len() * 96);
+        buf.extend_from_slice(&(self.nodes.len() as u32).to_le_bytes());
+        for n in &self.nodes {
+            buf.extend_from_slice(&(n.name.len() as u32).to_le_bytes());
+            buf.extend_from_slice(n.name.as_bytes());
+            buf.push(u8::from(n.parent.is_some()));
+            buf.extend_from_slice(&n.parent.unwrap_or(0).to_le_bytes());
+            buf.extend_from_slice(&(n.children.len() as u32).to_le_bytes());
+            for &c in &n.children {
+                buf.extend_from_slice(&c.to_le_bytes());
+            }
+            for v in [
+                n.direct_bytes,
+                n.direct_files,
+                n.folded_bytes,
+                n.folded_files,
+                n.total_bytes,
+                n.total_files,
+            ] {
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
+            buf.push(u8::from(n.system));
+        }
+        buf
+    }
+
+    /// 从 [`encode`](Self::encode) 的字节流恢复。
+    ///
+    /// 损坏/截断的数据返回 Err，调用方据此让缓存失效并回退全量扫描。
+    pub fn decode(bytes: &[u8]) -> Result<Self, String> {
+        struct Cur<'a> {
+            b: &'a [u8],
+            p: usize,
+        }
+        impl<'a> Cur<'a> {
+            fn take(&mut self, n: usize) -> Result<&'a [u8], String> {
+                let end = self.p.checked_add(n).ok_or("缓存长度溢出")?;
+                let s = self.b.get(self.p..end).ok_or("缓存数据被截断")?;
+                self.p = end;
+                Ok(s)
+            }
+            fn u32(&mut self) -> Result<u32, String> {
+                let a: [u8; 4] = self.take(4)?.try_into().unwrap();
+                Ok(u32::from_le_bytes(a))
+            }
+            fn u64(&mut self) -> Result<u64, String> {
+                let a: [u8; 8] = self.take(8)?.try_into().unwrap();
+                Ok(u64::from_le_bytes(a))
+            }
+            fn u8(&mut self) -> Result<u8, String> {
+                Ok(self.take(1)?[0])
+            }
+            fn str(&mut self) -> Result<String, String> {
+                let len = self.u32()? as usize;
+                let raw = self.take(len)?;
+                String::from_utf8(raw.to_vec()).map_err(|_| "缓存含非法 UTF-8 名称".to_string())
+            }
+        }
+
+        let mut c = Cur { b: bytes, p: 0 };
+        let count = c.u32()? as usize;
+        // 防御：单节点上限，避免损坏的 count 导致海量分配
+        if count == 0 || count > crate::core::analyze::DEFAULT_MAX_NODES * 2 {
+            return Err(format!("缓存节点数异常: {count}"));
+        }
+        let mut nodes = Vec::with_capacity(count);
+        for _ in 0..count {
+            let name = c.str()?;
+            let has_parent = c.u8()? != 0;
+            let parent_val = c.u32()?;
+            let parent = has_parent.then_some(parent_val);
+            let kids = c.u32()? as usize;
+            if kids > count {
+                return Err("缓存子节点数异常".into());
+            }
+            let mut children = Vec::with_capacity(kids);
+            for _ in 0..kids {
+                children.push(c.u32()?);
+            }
+            let direct_bytes = c.u64()?;
+            let direct_files = c.u64()?;
+            let folded_bytes = c.u64()?;
+            let folded_files = c.u64()?;
+            let total_bytes = c.u64()?;
+            let total_files = c.u64()?;
+            let system = c.u8()? != 0;
+            nodes.push(SpaceNode {
+                name,
+                parent,
+                children,
+                direct_bytes,
+                direct_files,
+                folded_bytes,
+                folded_files,
+                total_bytes,
+                total_files,
+                system,
+            });
+        }
+        Ok(Self { nodes })
+    }
+}
+
 /// 拼接路径片段。父串已以分隔符结尾时不再补，避免出现 `C:\\Windows`。
 fn join_label(parent: &str, name: &str) -> String {
     if parent.is_empty() {
@@ -187,11 +310,28 @@ fn join_label(parent: &str, name: &str) -> String {
 ///
 /// 线程安全性由调用方保证（扫描内核用一把 `Mutex` 包住，每处理完一个目录
 /// 插入一次）。插入是 `O(层数)` 次哈希查找，相对目录枚举的 IO 开销可忽略。
+/// hash(parent, name) → 子节点 id。用轻量哈希表替代整路径 `HashMap<PathBuf>`，
+/// 查找/插入都无需构造名字字符串（碰撞时校验节点并回退到子节点扫描）。
+#[inline]
+fn child_hash(parent: u32, name: &str) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64 ^ u64::from(parent).wrapping_mul(0x100_0000_01b3);
+    for &b in name.as_bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x100_0000_01b3);
+    }
+    h.rotate_left(23).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+}
+
 pub struct TreeBuilder {
     tree: SpaceTree,
-    /// 已建节点路径 → 索引。只含深度范围内的节点，因此大小有界。
-    index: HashMap<PathBuf, u32>,
     roots: Vec<PathBuf>,
+    /// 预转换的根显示名（分隔符统一为 `\`）
+    root_labels: Vec<String>,
+    /// `insert_relative` 惰性创建的 roots[0] 节点（第 1 层）
+    root_node: Option<u32>,
+    /// (parent,name) 哈希 → 节点 id；极低概率碰撞时用 `child_collisions` 兜底
+    child_index: HashMap<u64, u32>,
+    child_collisions: HashMap<u64, Vec<u32>>,
     max_depth: u32,
     max_nodes: usize,
 }
@@ -202,10 +342,17 @@ impl TreeBuilder {
     }
 
     pub fn with_limits(roots: Vec<PathBuf>, max_depth: u32, max_nodes: usize) -> Self {
+        let root_labels = roots
+            .iter()
+            .map(|r| r.display().to_string().replace('/', "\\"))
+            .collect();
         Self {
             tree: SpaceTree::empty(),
-            index: HashMap::new(),
             roots,
+            root_labels,
+            root_node: None,
+            child_index: HashMap::new(),
+            child_collisions: HashMap::new(),
             max_depth: max_depth.max(1),
             max_nodes: max_nodes.max(2),
         }
@@ -216,46 +363,78 @@ impl TreeBuilder {
     /// `bytes` / `files` 只能是该目录直属文件的值，不能是递归值 ——
     /// 递归值由 [`finish`](Self::finish) 自底向上累加得出，重复计入会让面积翻倍。
     pub fn insert(&mut self, dir: &Path, bytes: u64, files: u64, system: bool) {
-        // 先克隆根路径：`pick_root` 借用 `self.roots`，与后面的可变借用冲突
-        let Some(root) = self.pick_root(dir).cloned() else {
+        let Some(ri) = self.pick_root_index(dir) else {
             return;
         };
-
-        // 第 1 层：扫描根自身。名字存完整路径，面包屑才有起点可显示。
-        // 分隔符统一成正斜杠以外的 `\`：命令行传进来的根可能是 `E:/x`，
-        // 而子节点用 `\` 拼，不归一化就会显示成 `E:/x\y` 这种半拉子路径。
-        let root_label = root.display().to_string().replace('/', "\\");
-        let mut cur = self.ensure_child(0, &root_label, &root).unwrap_or(0);
-        let mut acc = root.to_path_buf();
+        let root = self.roots[ri].clone();
+        let root_label = self.root_labels[ri].clone();
+        let mut cur = self.ensure_child(0, &root_label).unwrap_or(0);
         let mut level = 1u32;
         let mut exact = true;
 
-        let comps: Vec<_> = dir
-            .strip_prefix(root)
-            .map(|p| p.components().collect())
-            .unwrap_or_default();
+        let rest = dir.strip_prefix(&root).ok();
+        if let Some(rest) = rest {
+            for comp in rest.components() {
+                if level >= self.max_depth {
+                    // 已到保留深度上限，余下层级折算进当前节点
+                    exact = false;
+                    break;
+                }
+                let name = comp.as_os_str().to_string_lossy();
+                match self.ensure_child(cur, &name) {
+                    Some(i) => {
+                        cur = i;
+                        level += 1;
+                    }
+                    None => {
+                        // 撞节点上限：折算进最近的已存在祖先
+                        exact = false;
+                        break;
+                    }
+                }
+            }
+        }
+        self.add_to_node(cur, bytes, files, system, exact);
+    }
 
-        for comp in comps {
+    /// 快速插入：`parts` 是相对 `roots[0]` 的目录名组件（不含根）。
+    ///
+    /// 与 [`insert`](Self::insert) 的建树/折算规则完全相同，但跳过路径解析、
+    /// 整路径 `HashMap<PathBuf>` 哈希与每层字符串分配 —— 供 MFT 索引重建路径使用
+    /// （重建时已有父链，直接给名字切片）。
+    pub fn insert_relative(&mut self, parts: &[&str], bytes: u64, files: u64, system: bool) {
+        let start = match self.root_node {
+            Some(i) => i,
+            None => {
+                let label = self.root_labels.first().cloned().unwrap_or_default();
+                let i = self.ensure_child(0, &label).unwrap_or(0);
+                self.root_node = Some(i);
+                i
+            }
+        };
+        let mut cur = start;
+        let mut level = 1u32;
+        let mut exact = true;
+        for &part in parts {
             if level >= self.max_depth {
-                // 已到保留深度上限，余下层级折算进当前节点
                 exact = false;
                 break;
             }
-            let name = comp.as_os_str().to_string_lossy().into_owned();
-            acc.push(comp);
-            match self.ensure_child(cur, &name, &acc) {
+            match self.ensure_child(cur, part) {
                 Some(i) => {
                     cur = i;
                     level += 1;
                 }
                 None => {
-                    // 撞节点上限：折算进最近的已存在祖先
                     exact = false;
                     break;
                 }
             }
         }
+        self.add_to_node(cur, bytes, files, system, exact);
+    }
 
+    fn add_to_node(&mut self, cur: u32, bytes: u64, files: u64, system: bool, exact: bool) {
         let node = &mut self.tree.nodes[cur as usize];
         if exact {
             node.direct_bytes += bytes;
@@ -269,19 +448,42 @@ impl TreeBuilder {
     }
 
     /// 找出该目录归属的扫描根（长前缀优先，兼容根之间互相嵌套）。
-    fn pick_root(&self, dir: &Path) -> Option<&PathBuf> {
+    fn pick_root_index(&self, dir: &Path) -> Option<usize> {
         self.roots
             .iter()
-            .filter(|r| dir.starts_with(r))
-            .max_by_key(|r| r.components().count())
+            .enumerate()
+            .filter(|(_, r)| dir.starts_with(r))
+            .max_by_key(|(_, r)| r.components().count())
+            .map(|(i, _)| i)
     }
+
     /// 取（必要时创建）指定父节点下名为 `name` 的子节点。
     ///
-    /// 返回 `None` 表示节点数已到上限，调用方应把体积折算进祖先。
-    fn ensure_child(&mut self, parent: u32, name: &str, full: &Path) -> Option<u32> {
-        if let Some(&i) = self.index.get(full) {
+    /// 通过 `hash(parent, name)` 索引定位（与名字长度/路径长度无关），
+    /// 碰撞或索引缺项时回退遍历该父节点的 children 校验；返回 `None`
+    /// 表示节点数已到上限，调用方应把体积折算进祖先。
+    fn ensure_child(&mut self, parent: u32, name: &str) -> Option<u32> {
+        let h = child_hash(parent, name);
+        let matches = |nodes: &[SpaceNode], i: u32| -> bool {
+            nodes
+                .get(i as usize)
+                .is_some_and(|n| n.parent == Some(parent) && n.name == name)
+        };
+        if let Some(&i) = self.child_index.get(&h)
+            && matches(&self.tree.nodes, i)
+        {
             return Some(i);
         }
+        if let Some(list) = self.child_collisions.get(&h) {
+            for &c in list {
+                if matches(&self.tree.nodes, c) {
+                    return Some(c);
+                }
+            }
+        }
+        // 注意：不存在「索引缺项」——每个建出的节点都会进 child_index 或
+        // child_collisions（见下方创建分支），所以走到这里说明该子节点确实不存在。
+        // 不能在这里再线性扫 children：新节点必走这里，高分支目录下会退化成 O(n²)。
         if self.tree.nodes.len() >= self.max_nodes {
             return None;
         }
@@ -292,7 +494,14 @@ impl TreeBuilder {
             ..Default::default()
         });
         self.tree.nodes[parent as usize].children.push(i);
-        self.index.insert(full.to_path_buf(), i);
+        match self.child_index.entry(h) {
+            std::collections::hash_map::Entry::Vacant(v) => {
+                v.insert(i);
+            }
+            std::collections::hash_map::Entry::Occupied(_) => {
+                self.child_collisions.entry(h).or_default().push(i);
+            }
+        }
         Some(i)
     }
 
@@ -485,6 +694,34 @@ mod tests {
         b.insert(Path::new(r"D:\elsewhere"), 100, 1, false);
         let tree = b.finish();
         assert!(tree.is_empty(), "不在扫描根下的路径不应建节点");
+    }
+
+    #[test]
+    fn encode_decode_roundtrip_preserves_every_field() {
+        let tree = build(
+            &[
+                (r"C:\data", 100, 1),
+                (r"C:\data\a", 200, 2),
+                (r"C:\data\a\b", 300, 3),
+            ],
+            3,
+            100,
+        );
+        let bytes = tree.encode();
+        let back = SpaceTree::decode(&bytes).expect("应能解码自己编码的字节流");
+        assert_eq!(back.len(), tree.len());
+        assert_eq!(back.total_bytes(), tree.total_bytes());
+        for i in 0..tree.len() as u32 {
+            assert_eq!(back.node(i), tree.node(i), "节点 {i} 应逐字段一致");
+        }
+    }
+
+    #[test]
+    fn decode_rejects_truncated_data() {
+        assert!(SpaceTree::decode(&[]).is_err());
+        let tree = build(&[(r"C:\data", 1, 1)], 5, 100);
+        let bytes = tree.encode();
+        assert!(SpaceTree::decode(&bytes[..bytes.len() - 3]).is_err());
     }
 
     #[test]

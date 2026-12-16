@@ -24,6 +24,7 @@ struct Config {
     repeat: usize,
     excludes: Vec<PathBuf>,
     as_json: bool,
+    clear_cache: bool,
 }
 
 impl Config {
@@ -33,6 +34,7 @@ impl Config {
         let mut top_n = 100usize;
         let mut repeat = 1usize;
         let mut as_json = false;
+        let mut clear_cache = false;
         let mut excludes: Vec<PathBuf> = Vec::new();
 
         let mut args = std::env::args().skip(1);
@@ -60,6 +62,7 @@ impl Config {
                     }
                 }
                 "--json" => as_json = true,
+                "--clear-cache" => clear_cache = true,
                 "-h" | "--help" => {
                     print_help();
                     std::process::exit(0);
@@ -75,13 +78,14 @@ impl Config {
             repeat,
             excludes,
             as_json,
+            clear_cache,
         })
     }
 }
 
 fn print_help() {
     println!(
-        "用法: scan_verify --path <目录> [--threads N] [--top N] [--repeat N] [--exclude <路径>] [--json]"
+        "用法: scan_verify --path <目录> [--threads N] [--top N] [--repeat N] [--exclude <路径>] [--clear-cache] [--json]"
     );
 }
 
@@ -117,6 +121,11 @@ fn main() {
         excludes: cfg.excludes.clone(),
         ..Default::default()
     };
+
+    if cfg.clear_cache {
+        let removed = scan::invalidate_cache(&cfg.path);
+        eprintln!("[cache] 已清除缓存: {removed}");
+    }
 
     if cfg!(debug_assertions) {
         eprintln!("警告: debug 构建，性能数字不代表实际。建议 --release。\n");
@@ -232,9 +241,22 @@ fn print_json(cfg: &Config, reports: &[RunReport]) {
     println!("  \"repeat\": {},", cfg.repeat);
     println!("  \"threads\": {},", cfg.threads);
     println!("  \"backend\": \"{}\",", best.backend.label());
+    let backends = reports
+        .iter()
+        .map(|r| format!("\"{}\"", r.backend.label()))
+        .collect::<Vec<_>>()
+        .join(", ");
+    println!("  \"backends\": [{backends}],");
     let tree_bytes = best.outcome.tree.total_bytes();
     println!("  \"tree_bytes\": {},", tree_bytes);
     println!("  \"tree_conserved\": {},", tree_bytes == p.bytes);
+    // 多轮结果一致性：缓存轮与全量轮的计数/字节必须完全相同
+    let first = &reports[0].outcome.progress;
+    let consistent = reports.iter().all(|r| {
+        let q = &r.outcome.progress;
+        q.files == first.files && q.dirs == first.dirs && q.bytes == first.bytes
+    });
+    println!("  \"results_consistent\": {},", consistent);
     println!("  \"denied\": {},", p.denied);
     println!("  \"io_errors\": {},", p.io_errors);
     println!("  \"issues_kept\": {},", best.outcome.issues.len());

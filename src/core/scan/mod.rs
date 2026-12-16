@@ -6,19 +6,17 @@
 //! # 架构
 //!
 //! ```text
-//!   调用方 ──start()──► 配置校验 ──► 后端选择（当前为 Walk）
-//!                                      │
-//!                                      ▼
-//!                            walk::start() 派生协调线程
-//!                                      ├─ 8 个 worker
-//!                                      └─ 100ms 进度采样线程
-//!                                              └─► mpsc ──► UI 轮询
+//!   调用方 ──start()──► 配置校验 ──► 后端选择
+//!                                      ├─ 管理员 + NTFS 卷根 + 有可用索引 → usn 增量（重放变更）
+//!                                      ├─ 管理员 + NTFS 卷根 → mft 全量（并落盘索引）
+//!                                      └─ 其他（子目录/非 NTFS/无权限）→ walk 遍历
 //! ```
 //!
-//! 当前 Walk 后端实现在 [`walk`]；后续 MFT / USN 后端在 `start` 处按配置接入，
-//! `ScanHandle`、进度与结果类型保持统一，UI 不需要感知后端差异。
+//! 三个后端经 `spawn_handle` 共用同一套 `ScanHandle`、取消/暂停标志与进度通道，
+//! UI 不需要感知后端差异。
 
 pub mod exclude;
+pub(crate) mod index;
 #[cfg(windows)]
 pub(crate) mod mft;
 pub mod topn;
@@ -48,6 +46,8 @@ pub enum ScanBackend {
     Walk,
     /// NTFS $MFT 直读，仅管理员 + NTFS 卷根可用
     Mft,
+    /// USN 增量：加载上次索引并重放变更（快于全量）
+    Usn,
 }
 
 impl ScanBackend {
@@ -55,6 +55,7 @@ impl ScanBackend {
         match self {
             ScanBackend::Walk => "目录遍历",
             ScanBackend::Mft => "MFT 直读",
+            ScanBackend::Usn => "USN 增量",
         }
     }
 }
@@ -196,16 +197,115 @@ where
 pub fn start(config: ScanConfig) -> Result<ScanHandle, String> {
     config.validate()?;
 
-    let eligible = config.roots.len() == 1
+    let is_root = config.roots.len() == 1
         && config.roots[0]
             .to_str()
-            .is_some_and(|p| mft::is_volume_root(Path::new(p)))
-        && mft_precheck(&config.roots[0]);
-
-    if eligible {
-        return mft::start(config);
+            .is_some_and(|p| mft::is_volume_root(Path::new(p)));
+    if !is_root {
+        return walk::start(config);
     }
-    walk::start(config)
+    if !mft_precheck(&config.roots[0]) {
+        return walk::start(config);
+    }
+
+    // MFT 可用。尝试 USN 增量快速路径：
+    //  - 卷序列号 / JournalID 匹配，且游标在 [FirstUsn, NextUsn] 内 ⇒ 走增量（读变更重放）
+    //  - 否则走全量 MFT 并落盘新索引
+    // 任何环节失败都静默回退全量，不影响正确性。
+    let drive = config.roots[0]
+        .to_string_lossy()
+        .as_bytes()
+        .first()
+        .copied()
+        .map(|b| b as char);
+    let cache_res = match drive {
+        Some(d) => probe_cache_context(d),
+        None => Err("无法解析卷盘符".to_string()),
+    };
+    if let Ok(cache_ctx) = cache_res {
+        if cache_ctx.journal.journal_id != 0 {
+            let index_file = index::index_path(cache_ctx.serial);
+            if let Ok(meta) = index::load_meta(&index_file) {
+                if index_usable(&meta, &cache_ctx) {
+                    // 索引可增量：读 USN 变更重放（线程内失败自动回退全量）。
+                    return mft::start_usn(config, cache_ctx);
+                }
+                eprintln!(
+                    "[cache] 索引不可增量（serial {} vs {}，journal {:x} vs {:x}，cursor {} 不在 [{}, {}]）",
+                    meta.volume_serial,
+                    cache_ctx.serial,
+                    meta.journal_id,
+                    cache_ctx.journal.journal_id,
+                    meta.next_usn,
+                    cache_ctx.journal.first_usn,
+                    cache_ctx.journal.next_usn
+                );
+            }
+            // 无索引或索引不可用：全量 MFT，扫完后落盘索引。
+            return mft::start(config, Some(cache_ctx));
+        }
+        // journal_id == 0 视为不可用，不缓存。
+        return mft::start(config, None);
+    }
+
+    // 拿不到 USN/卷序列号（非管理员、journal 未启用等）：扫描但不缓存。
+    eprintln!(
+        "[cache] 缓存不可用: {}",
+        cache_res.err().unwrap_or_default()
+    );
+    mft::start(config, None)
+}
+
+/// 删除指定卷根对应的索引缓存，强制下次走全量扫描。
+/// 返回是否确实删除了文件（不存在返回 false）。
+#[cfg(windows)]
+pub fn invalidate_cache(root: &Path) -> bool {
+    let Some(drive) = root.to_string_lossy().as_bytes().first().copied() else {
+        return false;
+    };
+    let Ok(serial) = crate::platform::windows::usn::volume_serial(drive as char) else {
+        return false;
+    };
+    let path = index::index_path(serial);
+    match std::fs::remove_file(&path) {
+        Ok(()) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(_) => false,
+    }
+}
+
+/// 非 Windows 平台无缓存，空实现。
+#[cfg(not(windows))]
+pub fn invalidate_cache(_root: &Path) -> bool {
+    false
+}
+
+/// 索引是否可用于增量：身份匹配且游标落在当前 journal 有效窗口内。
+#[cfg(windows)]
+fn index_usable(meta: &index::IndexMeta, now: &CacheContext) -> bool {
+    meta.volume_serial == now.serial
+        && meta.journal_id == now.journal.journal_id
+        && meta.journal_id != 0
+        && meta.next_usn >= now.journal.first_usn
+        && meta.next_usn <= now.journal.next_usn
+}
+
+/// 缓存判定所需的上下文：卷序列号 + 当前 journal 状态。
+#[cfg(windows)]
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CacheContext {
+    pub serial: u64,
+    pub journal: crate::platform::windows::usn::UsnJournalState,
+}
+
+/// 探测缓存上下文。失败返回具体原因，调用方据此禁用缓存并退化为纯 MFT 扫描。
+#[cfg(windows)]
+fn probe_cache_context(drive: char) -> Result<CacheContext, String> {
+    let serial = crate::platform::windows::usn::volume_serial(drive)
+        .map_err(|e| format!("取卷序列号失败: {e}"))?;
+    let journal = crate::platform::windows::usn::query_journal(drive)
+        .map_err(|e| format!("查询 USN journal 失败: {e}"))?;
+    Ok(CacheContext { serial, journal })
 }
 
 /// 启动扫描（非 Windows：只有 Walk 后端）。

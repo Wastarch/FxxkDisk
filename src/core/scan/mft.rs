@@ -1,51 +1,76 @@
-//! MFT 直读后端（Phase 2）。
+//! MFT 直读后端（Phase 2 / 3）。
 //!
 //! 管理员 + NTFS + 卷根场景下，直接读取 `$MFT` 而不是逐个打开目录。
 //! Walk 后端的实测瓶颈是「每目录 ~192µs 的打开成本」，目录密集场景下无解；
 //! MFT 把整个卷的元数据一次性顺序读出再并行解析，绕开了这个成本。
-//! 实测 `C:/` 全盘：Walk 9.34s，MFT 1.678s（见 docs/dev/BENCHMARK.md）。
+//! 实测 `C:/` 全盘：Walk 9.34s，MFT 2.5s（见 docs/dev/BENCHMARK.md）。
+//!
+//! # 两条子路径
+//!
+//! - **全量**（`start` → `run_mft`）：扫一遍 `$MFT`，建紧凑索引并落盘（带 USN 游标）。
+//! - **增量**（`start_usn` → `run_usn`）：加载上次索引，读 USN 变更，只重读变更过的
+//!   单条 MFT 记录替换条目，再重建结果。任何异常都回退全量，保证正确性。
 //!
 //! # 设计约束
 //!
-//! 1. **路径延迟解析**：`ntfs_ng::usage::Usage` 每个名字只占 48 字节，
-//!    路径靠 `DirectoryIndex` 按需拼。只有进入 Top N 的候选与建树需要的目录
-//!    才解析完整路径，避免为百万文件物化 PathBuf。
+//! 1. **路径延迟解析**：索引只存 32 字节条目 + 名字 arena，路径在重建结果时才拼。
 //! 2. **体积守恒**：目录体积自底向上汇总，树根体积恒等于统计总字节。
 //! 3. **口径差异（有意为之）**：MFT 读的是元数据，无「权限拒绝目录」概念；
 //!    一个文件的多个硬链接名会被分别计入（与 Walk 遍历到多个路径一致）。
-//!    因此 MFT 的文件/目录数会与 Walk 略有差异，属预期，见 BENCHMARK.md。
 //! 4. **回退**：非卷根、非 NTFS、无权限打开设备、解析失败 → 回退 Walk。
-//!    「取消」不算失败，不触发回退。
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use ntfs_ng::index::{self, DirId, PathPolicy};
+use ntfs_ng::index::PathPolicy;
 use ntfs_ng::scan::Scan;
 use ntfs_ng::source::{Device, DeviceOptions};
+use ntfs_ng::types;
 use ntfs_ng::usage::Usage;
+use ntfs_ng::value::{AttributeList, FileName};
 use ntfs_ng::volume::Volume;
 
-use super::types::{EntryKind, ScanIssue, ScanOutcome, ScanProgress};
-use super::{ScanBackend, ScanConfig, ScanHandle, TopN, spawn_handle};
-use crate::core::analyze::TreeBuilder;
+use super::index::{CompactIndex, IndexMeta, NewEntry};
+use super::types::{ScanIssue, ScanOutcome, ScanProgress};
+use super::{ScanBackend, ScanConfig, ScanHandle, spawn_handle};
 
 /// MFT 扫描使用的分块大小。64KiB 是 ntfs-ng 示例的默认值，
 /// 对 1024 字节的记录约 64 条一块，并行粒度与开销的平衡点。
 const CHUNK_BYTES: usize = 64 * 1024;
 
-/// 失败明细最多保留条数，与 Walk 后端一致。
-const MAX_ISSUES_KEPT: usize = 500;
+/// 增量重放允许的最大 USN 记录数；超过则直接回退全量（更快也更稳）。
+const MAX_USN_RECORDS: usize = 100_000;
+/// 增量重放允许的最大去重变更 record 数。
+const MAX_CHANGED_RECORDS: usize = 20_000;
+/// 增量重放后，去重变更 record 数达到此值才重写索引文件。
+/// 小增量跳过写盘可省掉每次 ~77MB 重写；索引停在旧游标，下次重放幂等。
+const SAVE_ON_REPLAY_MIN_RECORDS: usize = 2_000;
 
-/// 启动 MFT 后端。配置校验与后端选择由门面 `scan::start` 完成。
-pub(super) fn start(config: ScanConfig) -> Result<ScanHandle, String> {
+/// 启动 MFT 后端（全量扫描）。配置校验与后端选择由门面 `scan::start` 完成。
+pub(super) fn start(
+    config: ScanConfig,
+    cache_ctx: Option<super::CacheContext>,
+) -> Result<ScanHandle, String> {
     spawn_handle(
         "fxxk-scan-mft",
         ScanBackend::Mft,
-        move |cancel, pause, tx| run_mft(config, cancel, pause, tx),
+        move |cancel, pause, tx| run_mft(config, cache_ctx, cancel, pause, tx),
+    )
+}
+
+/// 启动 USN 增量后端：加载索引 + 重放变更；失败在内部回退全量。
+pub(super) fn start_usn(
+    config: ScanConfig,
+    cache_ctx: super::CacheContext,
+) -> Result<ScanHandle, String> {
+    spawn_handle(
+        "fxxk-scan-usn",
+        ScanBackend::Usn,
+        move |cancel, pause, tx| run_usn(config, cache_ctx, cancel, pause, tx),
     )
 }
 
@@ -76,9 +101,16 @@ fn device_path(root: &Path) -> String {
     format!(r"\\.\{letter}:")
 }
 
-/// 扫描主流程，运行在协调线程中。
+fn drive_char(root: &Path) -> Option<char> {
+    let s = root.to_string_lossy();
+    let b = s.as_bytes();
+    (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':').then(|| b[0] as char)
+}
+
+/// 全量扫描主流程，运行在协调线程中。
 fn run_mft(
     cfg: ScanConfig,
+    cache_ctx: Option<super::CacheContext>,
     cancel: Arc<AtomicBool>,
     pause: Arc<AtomicBool>,
     tx: mpsc::Sender<ScanProgress>,
@@ -132,8 +164,6 @@ fn run_mft(
     };
 
     // 扫描：observe 在每个 chunk 完成时于调用线程触发。
-    // 取消无法中断 ntfs-ng 内部已派发的 chunk，但能让结果标记为 cancelled，
-    // 并在暂停时阻塞后续 chunk 的进度推进（扫描线程仍在跑，属已知限制）。
     let scan = Scan::new(mft)
         .threads(cfg.threads.max(1))
         .chunk_bytes(CHUNK_BYTES);
@@ -161,10 +191,319 @@ fn run_mft(
         Err(e) => return backend_failed(&format!("MFT 扫描失败: {e}")),
     };
 
-    let mut outcome = assemble(&usage, &cfg, mft.problems());
+    // 由 Usage 生成紧凑索引（与后续增量共用同一份结构）。
+    let meta = match cache_ctx {
+        Some(ctx) => IndexMeta {
+            volume_serial: ctx.serial,
+            journal_id: ctx.journal.journal_id,
+            next_usn: ctx.journal.next_usn,
+            entry_count: 0,
+            arena_len: 0,
+        },
+        None => IndexMeta::default(),
+    };
+    // 预统计条目数与名字字节数，精确预分配（避免 arena 倍增造成内存峰值）。
+    let mut count = 0usize;
+    let mut name_bytes = 0usize;
+    for (_id, entry, name) in usage.entries() {
+        if !entry.is_alias() {
+            count += 1;
+            name_bytes += name.len();
+        }
+    }
+    let mut idx = CompactIndex::with_capacity(meta, count, name_bytes);
+    for (_id, entry, name) in usage.entries() {
+        if entry.is_alias() {
+            continue;
+        }
+        idx.push(
+            entry.record,
+            entry.parent().record,
+            entry.size,
+            name,
+            entry.is_directory(),
+        );
+    }
+    // Usage（含条目与名字 arena）在索引里已完整复制一份；先释放再建结果，
+    // 否则全量扫描峰值内存 = Usage + 索引 + 建树临时结构。
+    drop(usage);
+
+    let mut outcome = super::index::build_outcome(&idx, &cfg, mft.problems());
     outcome.progress.elapsed = started.elapsed();
     outcome.cancelled = cancel.load(Ordering::Acquire);
+
+    // 落盘索引供下次增量。
+    // 游标用「扫描开始前」的 next_usn：扫描期间的变更不在本次结果里，
+    // 下次增量会重放它们（重放是「重读整条 record」，幂等，不会重复计数）。
+    if let Some(ctx) = cache_ctx.filter(|_| !outcome.cancelled && !outcome.degraded)
+        && ctx.journal.journal_id != 0
+        && ctx.serial != 0
+    {
+        let path = super::index::index_path(ctx.serial);
+        if let Err(e) = super::index::save(&path, &idx) {
+            eprintln!("[mft] 索引落盘失败（不影响本次结果）: {e}");
+        }
+    }
     outcome
+}
+
+/// USN 增量主流程；任何异常回退全量 MFT。
+fn run_usn(
+    cfg: ScanConfig,
+    ctx: super::CacheContext,
+    cancel: Arc<AtomicBool>,
+    pause: Arc<AtomicBool>,
+    tx: mpsc::Sender<ScanProgress>,
+) -> ScanOutcome {
+    match try_replay(&cfg, &ctx, &cancel) {
+        Ok(outcome) => outcome,
+        Err(e) => {
+            eprintln!("[usn] 增量重放不可用，回退全量 MFT: {e}");
+            run_mft(cfg, Some(ctx), cancel, pause, tx)
+        }
+    }
+}
+
+/// 加载索引 → 读 USN → 重读变更 record 替换条目 → 重建结果。
+fn try_replay(
+    cfg: &ScanConfig,
+    ctx: &super::CacheContext,
+    cancel: &Arc<AtomicBool>,
+) -> Result<ScanOutcome, String> {
+    let started = Instant::now();
+    let trace = std::env::var_os("FXXKDISK_CACHE_TRACE").is_some();
+    let t0 = Instant::now();
+    let path = super::index::index_path(ctx.serial);
+    let mut idx = super::index::load(&path)?;
+    let t_load = t0.elapsed();
+    if idx.meta.volume_serial != ctx.serial || idx.meta.journal_id != ctx.journal.journal_id {
+        return Err("索引与当前卷/日志不匹配".into());
+    }
+    if idx.meta.next_usn < ctx.journal.first_usn {
+        return Err("USN 日志已回绕，索引游标失效".into());
+    }
+    let drive = drive_char(&cfg.roots[0]).ok_or("无法解析卷盘符")?;
+    let start_usn = idx.meta.next_usn;
+
+    let (changes, last_usn) = if ctx.journal.next_usn > start_usn {
+        crate::platform::windows::usn::read_changes(
+            drive,
+            idx.meta.journal_id,
+            start_usn,
+            MAX_USN_RECORDS,
+        )?
+    } else {
+        (Vec::new(), start_usn)
+    };
+
+    if !changes.is_empty() {
+        let dev_path = device_path(&cfg.roots[0]);
+        let options = DeviceOptions {
+            unbuffered: false,
+            ..DeviceOptions::default()
+        };
+        let device =
+            Device::open(&dev_path, options).map_err(|e| format!("打开 {dev_path} 失败: {e}"))?;
+        let volume = Volume::open(device).map_err(|e| format!("映射 $MFT 失败: {e}"))?;
+        if !volume.boot().is_ntfs() {
+            return Err("卷不是 NTFS".into());
+        }
+        let mft = volume.mft();
+
+        let mut changed: HashSet<u64> = HashSet::new();
+        for c in &changes {
+            // 16 以下是 NTFS 元文件，索引里本就不收
+            if c.record >= 16 {
+                changed.insert(c.record);
+            }
+        }
+        if changed.len() > MAX_CHANGED_RECORDS {
+            return Err(format!("变更 record 过多: {}", changed.len()));
+        }
+
+        let mut additions: Vec<NewEntry> = Vec::new();
+        let mut buf: Vec<u8> = Vec::new();
+        for &recno in &changed {
+            if let Some(entries) = parse_record_entries(mft, recno, &mut buf)? {
+                additions.extend(entries);
+            }
+        }
+        idx.apply_replay(&changed, additions, last_usn);
+        // 小增量不立即重写 77MB 索引：文件仍停在旧游标，下次从旧游标
+        // 重放是幂等的（按 record 整体替换）；累积到阈值再落盘推进游标。
+        if changed.len() >= SAVE_ON_REPLAY_MIN_RECORDS
+            && let Err(e) = super::index::save(&path, &idx)
+        {
+            eprintln!("[usn] 新索引落盘失败（不影响本次结果）: {e}");
+        }
+    } else if last_usn != start_usn {
+        idx.meta.next_usn = last_usn;
+        let _ = super::index::save(&path, &idx);
+    }
+
+    let t_replay = started.elapsed() - t_load;
+    let t1 = Instant::now();
+    let mut outcome = super::index::build_outcome(&idx, cfg, &[]);
+    if trace {
+        eprintln!(
+            "[usn] 阶段耗时: load={:?} replay={:?} build={:?}",
+            t_load,
+            t_replay,
+            t1.elapsed()
+        );
+    }
+    outcome.progress.elapsed = started.elapsed();
+    outcome.cancelled = cancel.load(Ordering::Acquire);
+    Ok(outcome)
+}
+
+/// 从单条 MFT 记录解析出它与 `Usage` 口径一致的条目（每个名字一条）。
+///
+/// - record 不在用 → `Ok(None)`（已删除，旧条目应移除）
+/// - 带 `$ATTRIBUTE_LIST` 的：按列表读扩展记录，扩展里的未命名 `$DATA` 覆盖大小、
+///   `$FILE_NAME` 补充名字（与 `Usage::fold/complete` 口径一致）
+fn parse_record_entries<S: ntfs_ng::source::ReadAt>(
+    mft: &ntfs_ng::mft::Mft<S>,
+    record_number: u64,
+    scratch: &mut Vec<u8>,
+) -> Result<Option<Vec<NewEntry>>, String> {
+    // ---- 基记录 ----
+    let (is_dir, mut names, mut size, name_size, data_found, ext_records) = {
+        let rec = mft
+            .record(record_number, scratch)
+            .map_err(|e| format!("读记录 {record_number} 失败: {e}"))?;
+        if !rec.in_use() {
+            return Ok(None);
+        }
+        if !rec.is_base() {
+            return Err("遇到扩展记录".into());
+        }
+        let is_dir = rec.is_directory();
+        let mut names: Vec<(u64, bool, String)> = Vec::new();
+        let mut name_size = 0u64;
+        let mut size = 0u64;
+        let mut data_found = false;
+        let mut ext_records: Vec<u64> = Vec::new();
+        for attr in rec.attributes() {
+            let Ok(attr) = attr else {
+                break;
+            };
+            match attr.type_code() {
+                types::FILE_NAME => {
+                    if let Ok(value) = attr.value()
+                        && let Ok(fname) = FileName::parse(value)
+                    {
+                        if name_size == 0 {
+                            name_size = fname.data_size;
+                        }
+                        names.push((
+                            fname.parent.record,
+                            fname.namespace.is_dos_only(),
+                            fname.name.to_string_lossy(),
+                        ));
+                    }
+                }
+                types::DATA if attr.is_unnamed() => {
+                    if let Some(s) = unnamed_data_size(&attr) {
+                        size = s;
+                        data_found = true;
+                    }
+                }
+                types::ATTRIBUTE_LIST => {
+                    if let Ok(value) = attr.value() {
+                        for entry in AttributeList::new(value) {
+                            let Ok(en) = entry else {
+                                break;
+                            };
+                            if en.segment.record != record_number {
+                                ext_records.push(en.segment.record);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        (is_dir, names, size, name_size, data_found, ext_records)
+    };
+    // 与 Usage 一致：无未命名 $DATA 时退回 $FILE_NAME 记录的大小（目录为 0）
+    if !data_found && !is_dir {
+        size = name_size;
+    }
+
+    // ---- 扩展记录：读属性列表指向的记录 ----
+    if !ext_records.is_empty() {
+        let mut seen: HashSet<u64> = HashSet::new();
+        let mut ext_data: Option<u64> = None;
+        for ext_no in ext_records {
+            if !seen.insert(ext_no) {
+                continue;
+            }
+            let ext = mft
+                .record(ext_no, scratch)
+                .map_err(|e| format!("读扩展记录 {ext_no} 失败: {e}"))?;
+            if !ext.in_use() {
+                continue;
+            }
+            for attr in ext.attributes() {
+                let Ok(attr) = attr else {
+                    break;
+                };
+                match attr.type_code() {
+                    types::FILE_NAME => {
+                        if let Ok(value) = attr.value()
+                            && let Ok(fname) = FileName::parse(value)
+                        {
+                            names.push((
+                                fname.parent.record,
+                                fname.namespace.is_dos_only(),
+                                fname.name.to_string_lossy(),
+                            ));
+                        }
+                    }
+                    types::DATA if attr.is_unnamed() => {
+                        if let Some(s) = unnamed_data_size(&attr) {
+                            ext_data = Some(s);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        // 扩展记录里的未命名 $DATA 覆盖基记录的大小
+        if let Some(s) = ext_data {
+            size = s;
+        }
+    }
+
+    // DOS 短名若同父目录已有长名，则是别名不计数（与 Usage 的 ALIAS 口径一致）
+    let mut out = Vec::with_capacity(names.len());
+    for (parent, dos, name) in &names {
+        if *dos && names.iter().any(|(p, d, _)| p == parent && !*d) {
+            continue;
+        }
+        out.push(NewEntry {
+            record: record_number,
+            parent: *parent,
+            size,
+            name: name.clone(),
+            is_dir,
+        });
+    }
+    Ok(Some(out))
+}
+
+/// 未命名 `$DATA` 的数据大小：常驻值长度，或非常驻首个 extent 的 data_size。
+fn unnamed_data_size(attr: &ntfs_ng::Attribute<'_>) -> Option<u64> {
+    if attr.is_resident() {
+        attr.data_size().ok()
+    } else if let Ok(ext) = attr.non_resident()
+        && ext.is_first()
+    {
+        Some(ext.data_size)
+    } else {
+        None
+    }
 }
 
 /// 后端不可用时的哨兵结果。`degraded` 置位，由门面识别并回退 Walk。
@@ -180,243 +519,11 @@ fn backend_failed(reason: &str) -> ScanOutcome {
     }
 }
 
-/// 从 Usage 组装 ScanOutcome。
-///
-/// 关键：所有目录的直属体积先按 DirId 累加，再自底向上汇总；
-/// 完整路径只对 TopN 候选与建树需要的目录解析。
-fn assemble(usage: &Usage, cfg: &ScanConfig, mft_problems: &[String]) -> ScanOutcome {
-    let index = &usage.index;
-    let root = cfg.roots[0]
-        .to_string_lossy()
-        .trim_end_matches(['\\', '/'])
-        .replace('/', "\\");
-    let dir_count = index.len();
-
-    // 每个 DirId 的直属文件体积/数量
-    let mut dir_bytes = vec![0u64; dir_count];
-    let mut dir_files = vec![0u64; dir_count];
-
-    let mut files = 0u64;
-    let mut dirs = 0u64;
-    let mut bytes = 0u64;
-    // 父目录不可达的文件体积，直接折算进扫描根
-    let mut orphan_bytes = 0u64;
-    let mut orphan_files = 0u64;
-    let mut by_ext: std::collections::HashMap<String, (u64, u64)> =
-        std::collections::HashMap::new();
-    let mut top_files = TopN::new(cfg.top_n, EntryKind::File);
-
-    // parents() 与 entries() 的 id 一一对应；alias 不计数。
-    let parents = usage.parents(cfg.threads.max(1));
-    for (id, entry, name) in usage.entries() {
-        if entry.is_alias() {
-            continue;
-        }
-        let parent = parents.get(id as usize).copied().unwrap_or(index::NONE);
-        let parent_idx = parent as usize;
-
-        if entry.is_directory() {
-            dirs += 1;
-            continue;
-        }
-
-        // 系统/隐藏文件开关（A7）：MFT 未暴露属性位，用名字启发式近似。
-        if !cfg.include_system && is_hidden_name(name) {
-            continue;
-        }
-
-        let size = entry.size;
-        files += 1;
-        bytes += size;
-        if parent_idx < dir_count {
-            dir_bytes[parent_idx] += size;
-            dir_files[parent_idx] += 1;
-        } else {
-            // 父目录不可达（orphan/deleted）：单独累计，建树时折算进根，
-            // 否则这部分体积会进 bytes 却不进树，破坏守恒。
-            orphan_bytes += size;
-            orphan_files += 1;
-        }
-
-        // 扩展名：从借用切片取，只对首次出现的扩展名分配 String
-        if let Some(ext) = extension_of(name) {
-            let key = ext.to_ascii_lowercase();
-            let slot = by_ext.entry(key).or_insert((0, 0));
-            slot.0 += 1;
-            slot.1 += size;
-        }
-
-        // TopN 候选：只有可能进榜的文件才解析完整路径。
-        // write_path 对 depth=0（根）输出空，depth>=1 输出从根子目录起的相对路径；
-        // 相对路径要插在 root 之后，且必须补一个前导分隔符（C: + Windows → C:\Windows）。
-        if top_files.min_size().is_none_or(|m| size >= m) {
-            let mut path = String::with_capacity(root.len() + name.len() + 64);
-            path.push_str(&root);
-            if index.depth(parent) > 0 {
-                let before = path.len();
-                index.write_path(parent, '\\', &mut path);
-                if path.len() > before {
-                    path.insert(before, '\\');
-                }
-            }
-            path.push('\\');
-            path.push_str(name);
-            top_files.push(PathBuf::from(path), size, 0);
-        }
-    }
-
-    // 保留直属值副本给树用（下面会把 dir_bytes 原地改成累计值）
-    let direct_bytes = dir_bytes.clone();
-    let direct_files = dir_files.clone();
-
-    // 自底向上汇总目录体积：按 depth 降序累加，无需假设 DirId 分配顺序。
-    let mut order: Vec<DirId> = (0..dir_count as u32).collect();
-    order.sort_unstable_by_key(|&id| std::cmp::Reverse(index.depth(id as DirId)));
-    for id in order {
-        let i = id as usize;
-        let (b, f) = (dir_bytes[i], dir_files[i]);
-        if let Some(p) = index.parent(id) {
-            let p = p as usize;
-            if p < dir_count {
-                dir_bytes[p] = dir_bytes[p].saturating_add(b);
-                dir_files[p] = dir_files[p].saturating_add(f);
-            }
-        }
-    }
-
-    // TopN 目录：从汇总后的直属数组里选最大的 top_n 个
-    let mut dir_sorted: Vec<(u64, u64, DirId)> = (0..dir_count as u32)
-        .map(|id| (dir_bytes[id as usize], dir_files[id as usize], id))
-        .filter(|(b, f, _)| *b > 0 || *f > 0)
-        .collect();
-    dir_sorted.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
-    let mut top_dirs = TopN::new(cfg.top_n, EntryKind::Directory);
-    for (b, f, id) in dir_sorted.into_iter().take(cfg.top_n * 4) {
-        let mut path = String::with_capacity(root.len() + 128);
-        path.push_str(&root);
-        if index.depth(id) > 0 {
-            let before = path.len();
-            index.write_path(id, '\\', &mut path);
-            if path.len() > before {
-                path.insert(before, '\\');
-            }
-        }
-        top_dirs.push(PathBuf::from(path), b, f);
-    }
-
-    // 目录树：用直属体积建树（非累计），递归值由 TreeBuilder::finish 自底向上算。
-    // 超过 5 层 / 20 万节点的部分由 TreeBuilder 自动折算进祖先，体积守恒。
-    //
-    // DirectoryIndex 语义：根 depth=0 且 path()=""；子目录 write_path 输出
-    // 从根子目录起的相对路径。不可达目录（orphan/cycle/too-deep）path 为空，
-    // 其体积折算进扫描根，保证树根 == 总字节。
-    let mut tree_builder = TreeBuilder::new(cfg.roots.clone());
-    let mut folded_to_root_bytes = 0u64;
-    let mut folded_to_root_files = 0u64;
-    for id in 0..dir_count as u32 {
-        let i = id as usize;
-        if direct_bytes[i] == 0 && direct_files[i] == 0 {
-            continue;
-        }
-        let mut path = String::with_capacity(root.len() + 128);
-        path.push_str(&root);
-        if index.depth(id) > 0 {
-            let before = path.len();
-            index.write_path(id, '\\', &mut path);
-            if path.len() > before {
-                path.insert(before, '\\');
-            } else {
-                // 不可达目录：路径为空，折算进根
-                path.truncate(before);
-            }
-        }
-        if path.len() == root.len() {
-            // 根自身或不可达目录，都记到根上
-            folded_to_root_bytes += direct_bytes[i];
-            folded_to_root_files += direct_files[i];
-            continue;
-        }
-        tree_builder.insert(
-            Path::new(&path),
-            direct_bytes[i],
-            direct_files[i],
-            is_system_dir(index, id),
-        );
-    }
-    // 关键：这里必须用 cfg.roots[0] 的原始路径（如 `C:/`，含 RootDir 组件），
-    // 不能用上面 trim 过的 `root`（`C:`）。TreeBuilder::pick_root 用
-    // `dir.starts_with(root)` 判断归属，而 Windows 上 `C:`.starts_with(`C:/`)
-    // 为 false（缺 RootDir），会让整个根目录的直属体积被静默丢弃 —— 根目录
-    // 恰恰放着 pagefile.sys/hiberfil.sys 这类大文件，一丢就是数百 MiB，
-    // 破坏「树根 == 总字节」守恒。
-    tree_builder.insert(
-        &cfg.roots[0],
-        folded_to_root_bytes + orphan_bytes,
-        folded_to_root_files + orphan_files,
-        false,
-    );
-    let tree = tree_builder.finish();
-
-    let issues: Vec<ScanIssue> = mft_problems
-        .iter()
-        .take(MAX_ISSUES_KEPT)
-        .map(|p| ScanIssue {
-            path: PathBuf::new(),
-            kind: super::ScanErrorKind::Other,
-            message: p.clone(),
-        })
-        .collect();
-
-    ScanOutcome {
-        progress: ScanProgress {
-            files,
-            dirs,
-            bytes,
-            current: None,
-            elapsed: Duration::ZERO,
-            denied: 0,
-            io_errors: mft_problems.len() as u64,
-        },
-        top_files: top_files.into_sorted_vec(),
-        top_dirs: top_dirs.into_sorted_vec(),
-        by_extension: by_ext
-            .into_iter()
-            .map(|(ext, (cnt, size))| (ext, cnt, size))
-            .collect(),
-        issues,
-        tree,
-        cancelled: false,
-        degraded: false,
-    }
-}
-
-/// 从文件名取扩展名切片（不含点）。无扩展名返回 None。
-fn extension_of(name: &str) -> Option<&str> {
-    let (_, ext) = name.rsplit_once('.')?;
-    if ext.is_empty() || ext.starts_with(' ') {
-        return None;
-    }
-    Some(ext)
-}
-
-/// 隐藏文件名的启发式判断（MFT usage 未暴露属性位）。
-fn is_hidden_name(name: &str) -> bool {
-    name.starts_with('.') || name.starts_with('$')
-}
-
-/// 目录是否为系统目录，用于 A7 的灰色 + 盾牌标识。
-fn is_system_dir(index: &index::DirectoryIndex, id: DirId) -> bool {
-    let name = index.name_str(id);
-    name.starts_with('$') || name.eq_ignore_ascii_case("System Volume Information")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// 回归：TreeBuilder::insert 把根目录体积记到 `cfg.roots[0]` 上。
-    /// 若误用 trim 后的 `C:`（缺 RootDir 组件），`Path::starts_with` 会失败，
-    /// 整棵树的根体积被静默丢弃 —— 曾导致 C:/ 全盘丢 297 MiB。
+    /// 回归：TreeBuilder 用 `cfg.roots[0]` 匹配根路径；trim 后的 `C:` 会失配。
     #[test]
     #[cfg(windows)]
     fn volume_root_insert_path_must_keep_root_dir_component() {
@@ -430,9 +537,6 @@ mod tests {
         );
         assert!(raw.starts_with(raw), "原始卷根能匹配自身");
         assert!(child.starts_with(raw), "子目录能匹配卷根");
-
-        // 修复后的选择：根目录 insert 用 raw（cfg.roots[0]），不是 trimmed
-        assert!(raw.starts_with(raw));
     }
 
     #[test]
@@ -443,5 +547,13 @@ mod tests {
         assert!(!is_volume_root(Path::new("C:\\Windows")));
         assert!(!is_volume_root(Path::new("D:\\data\\sub")));
         assert!(!is_volume_root(Path::new("relative\\path")));
+    }
+
+    #[test]
+    fn drive_char_accepts_only_drive_roots() {
+        assert_eq!(drive_char(Path::new("C:/")), Some('C'));
+        assert_eq!(drive_char(Path::new("d:\\")), Some('d'));
+        assert_eq!(drive_char(Path::new("/tmp")), None);
+        assert_eq!(drive_char(Path::new("")), None);
     }
 }
