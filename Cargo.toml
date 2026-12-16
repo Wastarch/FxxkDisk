@@ -8,6 +8,7 @@ default-run = "FxxkDisk"
 
 [dependencies]
 gpui-kit = "0.13.0"
+serde_json = "1"
 
 # 包名保留产品名 FxxkDisk，crate 名按 Rust 规范使用 snake_case
 [lib]

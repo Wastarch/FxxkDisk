@@ -120,6 +120,14 @@ impl DeleteMode {
         }
     }
 
+    /// 机器可读标识（审计日志用）。
+    pub fn slug(self) -> &'static str {
+        match self {
+            Self::RecycleBin => "recycle_bin",
+            Self::Permanent(_) => "permanent",
+        }
+    }
+
     pub fn is_permanent(self) -> bool {
         matches!(self, Self::Permanent(_))
     }

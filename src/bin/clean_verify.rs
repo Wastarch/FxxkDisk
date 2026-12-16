@@ -19,11 +19,13 @@ use fxxk_disk::core::cleanup::{
     PermanentDeleteConfirmation, Selection,
 };
 use fxxk_disk::core::guard::{PathGuard, ProtectList};
+use fxxk_disk::core::store::audit;
 
 struct Config {
     path: PathBuf,
     execute: bool,
     mode: DeleteMode,
+    audit_path: Option<PathBuf>,
     under: Option<PathBuf>,
     limit: Option<usize>,
     large_bytes: Option<u64>,
@@ -35,6 +37,7 @@ fn parse() -> Result<Config, String> {
         path: PathBuf::from("C:/"),
         execute: false,
         mode: DeleteMode::RecycleBin,
+        audit_path: None,
         under: None,
         limit: None,
         large_bytes: None,
@@ -51,6 +54,7 @@ fn parse() -> Result<Config, String> {
             "--confirm-permanent" => {
                 confirm_permanent = Some(args.next().ok_or("--confirm-permanent 需要确认短语")?);
             }
+            "--audit" => cfg.audit_path = Some(PathBuf::from(args.next().ok_or("--audit 需要值")?)),
             "--under" => cfg.under = Some(PathBuf::from(args.next().ok_or("--under 需要值")?)),
             "--limit" => {
                 let v = args.next().ok_or("--limit 需要值")?;
@@ -66,10 +70,14 @@ fn parse() -> Result<Config, String> {
             }
             "-h" | "--help" => {
                 println!(
-                    "用法: clean_verify [--path <卷根>] [--under <目录>] [--limit N] [--large-bytes N] [--execute] [--permanent --confirm-permanent <短语>]"
+                    "用法: clean_verify [--path <卷根>] [--under <目录>] [--limit N] [--large-bytes N] [--execute] [--permanent --confirm-permanent <短语>] [--audit <jsonl>]"
                 );
                 println!(
                     "  --execute 默认移入回收站；--permanent 需配合 --confirm-permanent \"{PERMANENT_CONFIRM_PHRASE}\""
+                );
+                println!(
+                    "  --audit 指定审计日志路径（默认 {}）",
+                    audit::default_path().display()
                 );
                 std::process::exit(0);
             }
@@ -221,9 +229,29 @@ fn main() {
         cleanup::delete_candidates(&sel.candidates, &cfg.path, &protect, cfg.mode, !cfg.execute);
     print_report(&report, cfg.list);
 
+    if !report.dry_run {
+        let audit_path = cfg.audit_path.clone().unwrap_or_else(audit::default_path);
+        match audit::append_cleanup(&audit_path, &cfg.path, &report) {
+            Ok(record) => println!(
+                "\n审计日志: {}（{}，{} 条，条目/成功/跳过/失败 = {}/{}/{}/{}）",
+                audit_path.display(),
+                record.time,
+                record.items,
+                record.items,
+                record.succeeded,
+                record.skipped,
+                record.failed
+            ),
+            Err(e) => {
+                eprintln!("\n[error] 审计日志写入失败: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
+
     if !cfg.execute {
         println!(
-            "\n（dry-run：未删除任何文件；加 --execute 才执行，默认移入回收站；永久删除需 --permanent --confirm-permanent \"{PERMANENT_CONFIRM_PHRASE}\"）"
+            "\n（dry-run：未删除任何文件、不写审计日志；加 --execute 才执行，默认移入回收站；永久删除需 --permanent --confirm-permanent \"{PERMANENT_CONFIRM_PHRASE}\"）"
         );
     }
 }
