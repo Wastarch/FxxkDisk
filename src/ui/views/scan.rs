@@ -221,6 +221,8 @@ fn result(session: &Session, cx: &mut Context<AppShell>) -> AnyElement {
     let ranks = session.ranks();
     let tab = session.tab;
     let root_label = session.root_label("未知路径");
+    // F7：只读卷 / 网络盘 / 光驱等可扫描统计与浏览，但清理入口整体禁用
+    let cleanup_block = session.scan_cleanup_block();
 
     div()
         .flex()
@@ -306,6 +308,19 @@ fn result(session: &Session, cx: &mut Context<AppShell>) -> AnyElement {
                         "{} 个目录因权限不足未扫描，{} 个出现 IO 错误。以管理员身份运行可覆盖更多目录。",
                         p.denied, p.io_errors
                     )),
+            )
+        })
+        .when(cleanup_block.is_some(), |d| {
+            d.child(
+                div()
+                    .p_2()
+                    .rounded_md()
+                    .bg(warning.opacity(0.12))
+                    .text_sm()
+                    .child(match cleanup_block {
+                        Some(block) => format!("{}：{}", block.label(), block.message()),
+                        None => String::new(),
+                    }),
             )
         })
         .child(

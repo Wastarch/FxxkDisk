@@ -9,6 +9,7 @@ use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::*;
 
 use crate::core::units::{Base, format_size};
+use crate::platform::VolumeInfo;
 use crate::platform::VolumeKind;
 use crate::ui::app::AppShell;
 use crate::ui::session::Session;
@@ -141,11 +142,7 @@ pub fn render(session: &Session, cx: &mut Context<AppShell>) -> AnyElement {
         .into_any_element()
 }
 
-fn volume_card(
-    idx: usize,
-    vol: &crate::platform::VolumeInfo,
-    cx: &mut Context<AppShell>,
-) -> impl IntoElement {
+fn volume_card(idx: usize, vol: &VolumeInfo, cx: &mut Context<AppShell>) -> impl IntoElement {
     let theme = cx.theme();
     let border = theme.border;
     let muted = theme.muted_foreground;
@@ -156,6 +153,11 @@ fn volume_card(
     let text_color = usage_text_color(percent, theme.warning, theme.danger, theme.foreground);
 
     let root = std::path::PathBuf::from(&vol.mount_point);
+    // F7：只读卷 / 网络盘 / 光驱等清理被整体禁用，但统计与浏览（点击扫描）保留，
+    // 因此徽标与原因文案只做提示，不拦截卡片的点击。
+    let cleanup_block = vol.cleanup_block();
+    // 只读卷已经有「只读」小标签，类型徽标仅对网络盘/光驱等展示，避免重复。
+    let block_badge = cleanup_block.filter(|b| *b != crate::platform::CleanupBlock::ReadOnly);
 
     // 边框不能用 theme.accent：shadcn 语义下它是浅色高亮背景，
     // Default Light 为 neutral-100 近白色，边框几乎不可见（capacity.rs 有同样踩坑记录）。
@@ -221,6 +223,22 @@ fn volume_card(
                         })
                         .when(vol.read_only, |d| {
                             d.child(div().text_xs().text_color(theme.warning).child("只读"))
+                        })
+                        // F7：仅统计与浏览的卷给出醒目徽标
+                        .when(block_badge.is_some(), |d| {
+                            d.child(
+                                div()
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded_sm()
+                                    .text_xs()
+                                    .text_color(theme.warning)
+                                    .bg(theme.warning.opacity(0.12))
+                                    .child(match block_badge {
+                                        Some(b) => b.label(),
+                                        None => "",
+                                    }),
+                            )
                         }),
                 )
                 // 右侧百分比固定最小宽度，避免随左侧内容长度漂移
@@ -243,4 +261,17 @@ fn volume_card(
                 .text_color(muted)
                 .child(capacity_summary(used, vol.free_bytes, vol.total_bytes)),
         )
+        // F7：清理被整体禁用的卷保留统计/浏览，但必须写明原因文案
+        .when(cleanup_block.is_some(), |d| {
+            d.child(
+                div()
+                    .mt_1()
+                    .text_xs()
+                    .text_color(theme.warning)
+                    .child(match cleanup_block {
+                        Some(b) => b.message(),
+                        None => "",
+                    }),
+            )
+        })
 }

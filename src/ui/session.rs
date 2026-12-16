@@ -277,6 +277,16 @@ impl Session {
             .map(|r| r.display().to_string())
             .unwrap_or_else(|| fallback.to_string())
     }
+
+    /// 当前扫描根所在卷被禁用清理的原因（F7）；`None` 表示可清理或尚无扫描根。
+    ///
+    /// 只读卷 / 网络盘 / 光驱等仍可扫描统计与浏览，但清理入口整体禁用，
+    /// 界面据此在结果页给出原因文案。
+    pub fn scan_cleanup_block(&self) -> Option<crate::platform::CleanupBlock> {
+        self.scan_root
+            .as_deref()
+            .and_then(crate::platform::cleanup_block_for)
+    }
 }
 
 impl Default for Session {

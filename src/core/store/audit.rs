@@ -374,6 +374,7 @@ mod tests {
         let report = DeleteReport {
             dry_run: false,
             mode: DeleteMode::RecycleBin,
+            volume_block: None,
             targets: 4,
             succeeded: 2,
             freed_bytes: 30,

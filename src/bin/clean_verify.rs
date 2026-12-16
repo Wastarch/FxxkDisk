@@ -190,6 +190,11 @@ fn main() {
         }
     };
     println!("卷根: {}", cfg.path.display());
+    // F7：只读卷 / 网络盘 / 光驱等整体禁用清理，仅保留统计与浏览
+    match fxxk_disk::platform::cleanup_block_for(&cfg.path) {
+        Some(block) => println!("卷清理能力: 已禁用（{}）", block.message()),
+        None => println!("卷清理能力: 允许清理"),
+    }
     println!("配置文件: {}", cfg.config_path.display());
     println!(
         "保护名单: 系统 {} 项 + 用户 {} 项",

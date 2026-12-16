@@ -4,16 +4,20 @@
 //! 全部为只读查询，不会修改任何系统状态。
 
 use std::ffi::OsString;
-use std::os::windows::ffi::OsStringExt;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::path::Path;
 
 use windows_sys::Win32::Storage::FileSystem::{
     GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDriveStringsW, GetVolumeInformationW,
+    GetVolumePathNameW,
 };
 
-use crate::platform::{PlatformError, VolumeInfo, VolumeKind, VolumeProvider};
+use crate::platform::{CleanupBlock, PlatformError, VolumeInfo, VolumeKind, VolumeProvider};
 
 /// 单个盘符路径缓冲区长度。`C:\` 加 nul 终止符，留出余量。
 const MAX_PATH_W: usize = 261;
+/// `GetVolumePathNameW` 输出的卷挂载点缓冲区长度；卷可挂载在深层目录下，留足空间。
+const MAX_VOLUME_PATH_W: usize = 1024;
 
 /// 基于 Win32 API 的卷信息提供者。
 #[derive(Debug, Default, Clone, Copy)]
@@ -47,6 +51,65 @@ pub fn query_volumes() -> Result<Vec<VolumeInfo>, PlatformError> {
         }
     }
     Ok(volumes)
+}
+
+/// 取路径所属卷的挂载点（如 `C:\`、`\\server\share\`）。
+///
+/// 用 `GetVolumePathNameW` 而不是手动解析盘符：网络映射盘、挂载到
+/// 目录下的卷（volume mount point）都能拿到真实卷根。
+fn volume_root_for_path(path: &Path) -> Option<String> {
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut buf = vec![0u16; MAX_VOLUME_PATH_W];
+    let ok =
+        unsafe { GetVolumePathNameW(wide.as_ptr(), buf.as_mut_ptr(), MAX_VOLUME_PATH_W as u32) };
+    if ok == 0 {
+        return None;
+    }
+    let root = from_wide_nul(&buf);
+    (!root.is_empty()).then_some(root)
+}
+
+/// 查询卷的类型与只读标志（`FILE_READ_ONLY_VOLUME`）。
+fn query_kind_and_read_only(root: &str) -> (VolumeKind, bool) {
+    let wide = to_wide(root);
+    let kind = map_drive_type(unsafe { GetDriveTypeW(wide.as_ptr()) });
+
+    let mut flags: u32 = 0;
+    let ok = unsafe {
+        GetVolumeInformationW(
+            wide.as_ptr(),
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut flags,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    // FILE_READ_ONLY_VOLUME = 0x0008_0000；查询失败按非只读处理，
+    // 由卷类型判定兜底，不把"查不到"误当成"可清理"放行网络盘。
+    let read_only = ok != 0 && flags & 0x0008_0000 != 0;
+    (kind, read_only)
+}
+
+/// 判定路径所在卷是否禁止清理（F7）；`None` 表示允许。
+///
+/// 无法识别所属卷时保守返回 [`CleanupBlock::Unknown`]。
+pub fn cleanup_block_for_path(path: &Path) -> Option<CleanupBlock> {
+    let Some(root) = volume_root_for_path(path) else {
+        return Some(CleanupBlock::Unknown);
+    };
+    let (kind, read_only) = query_kind_and_read_only(&root);
+    match kind.cleanup_block() {
+        Some(block) => Some(block),
+        None if read_only => Some(CleanupBlock::ReadOnly),
+        None => None,
+    }
 }
 
 /// 调用 `GetLogicalDriveStringsW` 取得形如 `C:\` 的挂载点列表。
@@ -236,6 +299,43 @@ mod tests {
                 "卷 {} 的已用+可用应等于总容量",
                 v.mount_point
             );
+        }
+    }
+
+    #[test]
+    fn path_lookup_matches_enumerated_volume_state() {
+        // 枚举到的每个卷根，按路径查询应得到同一结论（允许清理 vs 禁用原因）
+        let volumes = query_volumes().expect("枚举卷不应失败");
+        assert!(!volumes.is_empty());
+        for v in &volumes {
+            let root = format!("{}\\", v.mount_point.trim_end_matches('\\'));
+            let by_path = cleanup_block_for_path(Path::new(&root));
+            let expected = match v.kind.cleanup_block() {
+                Some(block) => Some(block),
+                None if v.read_only => Some(CleanupBlock::ReadOnly),
+                None => None,
+            };
+            assert_eq!(
+                by_path, expected,
+                "卷 {} 的按路径判定应与枚举一致",
+                v.mount_point
+            );
+        }
+    }
+
+    #[test]
+    fn system_drive_resolves_or_reports_unknown() {
+        let block = cleanup_block_for_path(Path::new(r"C:\Windows\Temp"));
+        assert!(
+            block.is_none() || block == Some(CleanupBlock::Unknown),
+            "C: 盘应为可清理或保守未知，实际 {block:?}"
+        );
+        if let Ok(system_drive) = std::env::var("SystemDrive") {
+            let root = format!("{system_drive}\\");
+            let (kind, read_only) = query_kind_and_read_only(&root);
+            if kind == VolumeKind::Fixed && !read_only {
+                assert_eq!(cleanup_block_for_path(Path::new(&root)), None);
+            }
         }
     }
 }

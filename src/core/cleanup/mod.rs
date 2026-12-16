@@ -43,6 +43,7 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use crate::core::guard::{PathGuard, ProtectList, ProtectionLevel};
+use crate::platform::CleanupBlock;
 
 #[cfg(windows)]
 use crate::core::scan::index::{self, CompactIndex, FLAG_DIR};
@@ -266,6 +267,8 @@ pub enum SkipReason {
     AccessDenied,
     /// 当前卷不支持回收站（网络盘/光驱等），不会降级为永久删除
     RecycleUnavailable,
+    /// 当前卷整体禁用清理（只读卷/网络盘/光驱等，F7），仅统计与浏览
+    VolumeCleanupDisabled,
     /// 操作被取消或中止
     Aborted,
 }
@@ -284,6 +287,7 @@ impl SkipReason {
             SkipReason::SharingViolation => "文件被占用",
             SkipReason::AccessDenied => "无权限",
             SkipReason::RecycleUnavailable => "回收站不可用",
+            SkipReason::VolumeCleanupDisabled => "卷已禁用清理",
             SkipReason::Aborted => "操作被中止",
         }
     }
@@ -311,6 +315,9 @@ pub struct DeleteReport {
     pub dry_run: bool,
     /// 本次删除方式；默认移入回收站
     pub mode: DeleteMode,
+    /// 所属卷被整体禁用清理时的原因（F7）；`None` 表示卷允许清理。
+    /// 非 `None` 时所有候选都会以 [`SkipReason::VolumeCleanupDisabled`] 跳过。
+    pub volume_block: Option<CleanupBlock>,
     /// 传入的候选总数
     pub targets: u64,
     /// 通过校验收到的候选数：实际删除数（或 dry_run 下的"将删除数"）
@@ -523,6 +530,9 @@ pub fn cleanup_candidates(
     if !crate::core::scan::mft::is_volume_root(root) {
         return Err("清理候选仅支持卷根（如 C:/ 或 C:）".into());
     }
+    // 0. 卷级入口禁用（F7）：只读介质 / 网络盘等直接拒绝，连候选都不选。
+    //    `delete_candidates` 还有一层兜底，避免绕过入口直接调用删除。
+    ensure_cleanup_allowed(root, &crate::platform::cleanup_block_for)?;
     let Some(drive) = root
         .to_string_lossy()
         .as_bytes()
@@ -547,6 +557,19 @@ pub fn cleanup_candidates(
     _protect: &ProtectList,
 ) -> Result<Selection, String> {
     Err("清理候选仅支持 Windows 卷根索引".into())
+}
+
+/// 清理入口的卷级门禁（F7）：只读介质、网络盘等整体禁用清理并返回原因文案。
+///
+/// 判定函数以参数注入，便于在没有任何特殊卷的机器上单测拒绝分支。
+fn ensure_cleanup_allowed(
+    root: &Path,
+    block_for: &dyn Fn(&Path) -> Option<CleanupBlock>,
+) -> Result<(), String> {
+    match block_for(root) {
+        Some(block) => Err(block.message().to_string()),
+        None => Ok(()),
+    }
 }
 
 /// 把系统错误映射为可预期跳过原因。
@@ -614,6 +637,11 @@ fn record_delete_success(report: &mut DeleteReport, size: u64) {
 /// `scope_root` 是允许删除的边界（通常为卷根）；候选路径必须位于其下，
 /// 因此候选与清理根天然同卷。`mode` 默认 [`DeleteMode::RecycleBin`]；
 /// 永久删除必须携带 [`PermanentDeleteConfirmation`]。
+///
+/// 所属卷被整体禁用清理时（F7：只读卷 / 网络盘 / 光驱等），无论
+/// `dry_run` 与否、无论删除方式为何，所有候选都以
+/// [`SkipReason::VolumeCleanupDisabled`] 跳过，`report.volume_block`
+/// 给出原因，绝不执行任何删除调用。
 pub fn delete_candidates(
     candidates: &[CleanupCandidate],
     scope_root: &Path,
@@ -621,12 +649,53 @@ pub fn delete_candidates(
     mode: DeleteMode,
     dry_run: bool,
 ) -> DeleteReport {
+    delete_candidates_inner(
+        candidates,
+        scope_root,
+        protect,
+        mode,
+        dry_run,
+        &crate::platform::cleanup_block_for,
+    )
+}
+
+/// [`delete_candidates`] 的内部实现；卷级判定以函数注入，便于在
+/// 没有真实网络盘/光驱的机器上单测整条跳过分支。
+fn delete_candidates_inner(
+    candidates: &[CleanupCandidate],
+    scope_root: &Path,
+    protect: &ProtectList,
+    mode: DeleteMode,
+    dry_run: bool,
+    cleanup_block_for: &dyn Fn(&Path) -> Option<CleanupBlock>,
+) -> DeleteReport {
     let mut report = DeleteReport {
         dry_run,
         mode,
+        volume_block: None,
         targets: candidates.len() as u64,
         ..Default::default()
     };
+
+    // 0. 卷级判定（F7）：只读介质 / 网络盘 / 光驱等整体禁用清理。
+    //    放在所有逐条校验之前 —— 这些卷上的候选连 dry-run 都不应"通过"，
+    //    否则预演会给出"将会删除"的错误承诺。
+    //    判定对象是 `scope_root` 所在卷：候选必须位于其下（第 1 步），
+    //    因此候选与清理根天然同卷，无需逐条探测候选路径。
+    if !candidates.is_empty()
+        && let Some(block) = cleanup_block_for(scope_root)
+    {
+        report.volume_block = Some(block);
+        for c in candidates {
+            let normalized = PathGuard::normalize(&c.path).path;
+            report.skipped.push(DeleteSkip {
+                path: normalized,
+                reason: SkipReason::VolumeCleanupDisabled,
+                detail: block.message().to_string(),
+            });
+        }
+        return report;
+    }
 
     for c in candidates {
         let normalized = PathGuard::normalize(&c.path).path;
@@ -1126,6 +1195,65 @@ mod tests {
         );
         assert_eq!(report.failed.len(), 1, "未知返回码必须进入失败明细");
         assert!(report.failed[0].message.contains("0x402"));
+    }
+
+    #[test]
+    fn cleanup_entry_is_rejected_on_blocked_volumes() {
+        let net = |_: &Path| Some(CleanupBlock::Network);
+        let err = ensure_cleanup_allowed(Path::new("Z:/"), &net).unwrap_err();
+        assert!(err.contains("网络盘"), "{err}");
+        assert!(err.contains("仅支持统计与浏览"), "{err}");
+
+        let ro = |_: &Path| Some(CleanupBlock::ReadOnly);
+        let err = ensure_cleanup_allowed(Path::new("E:/"), &ro).unwrap_err();
+        assert!(err.contains("只读"), "{err}");
+
+        let ok = |_: &Path| None;
+        assert!(ensure_cleanup_allowed(Path::new("C:/"), &ok).is_ok());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn delete_candidates_skips_everything_on_blocked_volume() {
+        let dir = work_dir("blocked");
+        let a = dir.join("a.tmp");
+        std::fs::write(&a, b"keep me").unwrap();
+        let c = CleanupCandidate {
+            record: 1,
+            path: a.clone(),
+            size: 7,
+            category: CandidateCategory::CacheDir,
+        };
+        let blocked = |_: &Path| Some(CleanupBlock::Network);
+
+        let perm = DeleteMode::permanent(PermanentDeleteConfirmation::acknowledge_unrecoverable());
+        for (dry_run, mode) in [
+            (true, DeleteMode::RecycleBin),
+            (false, DeleteMode::RecycleBin),
+            (false, perm),
+        ] {
+            let report = delete_candidates_inner(
+                std::slice::from_ref(&c),
+                &dir,
+                &protect(),
+                mode,
+                dry_run,
+                &blocked,
+            );
+            assert_eq!(report.volume_block, Some(CleanupBlock::Network));
+            assert_eq!(report.succeeded, 0, "禁用卷上不能有成功项");
+            assert_eq!(report.freed_bytes, 0);
+            assert!(report.failed.is_empty());
+            assert_eq!(report.skipped.len(), 1);
+            assert_eq!(report.skipped[0].reason, SkipReason::VolumeCleanupDisabled);
+            assert!(
+                report.skipped[0].detail.contains("网络盘"),
+                "跳过原因必须带可读文案: {}",
+                report.skipped[0].detail
+            );
+            assert!(a.exists(), "禁用卷上绝不能删除文件（dry_run={dry_run}）");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
