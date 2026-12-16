@@ -1,19 +1,18 @@
-# Phase 0 scan baseline collector (Windows / PowerShell 5.1+).
+# Scan baseline collector for FxxkDisk (Windows / PowerShell 5.1+).
 #
-# Runs the same workload through:
+# Measures only our own scanner against the filesystem traversal lower bound:
 #   1. bench/scan_bench  - pure read_dir traversal lower bound
-#   2. scan_verify       - current FxxkDisk scan kernel (8 threads by default)
-# and writes per-run JSON plus summary.tsv / summary.json under
-# target/bench-results/phase0-<tag>/.
+#   2. scan_verify       - FxxkDisk scan kernel (8 threads by default)
 #
-# LightC 2.19.5 has no benchmark CLI; its timings are captured manually in its
-# UI. This script creates lightc-manual.tsv for the same paths. Fill
-# first_ms / warm_best_ms, then merge without rerunning:
-#   powershell -NoProfile -ExecutionPolicy Bypass -File scripts/bench_phase0.ps1 `
-#     -SummarizeOnly -Tag <tag> -LightCTsv target/bench-results/phase0-<tag>/lightc-manual.tsv
+# Writes per-path JSON plus summary.tsv / summary.json under
+# target/bench-results/scan-<tag>/.
 #
-# Typical first run (release build + 3 rounds on the default path set):
-#   powershell -NoProfile -ExecutionPolicy Bypass -File scripts/bench_phase0.ps1 -Repeat 3
+# Typical run (release build + 3 rounds on the default path set):
+#   powershell -NoProfile -ExecutionPolicy Bypass -File scripts/bench_baseline.ps1 -Repeat 3
+#
+# Re-summarize an existing tag without running benchmarks:
+#   powershell -NoProfile -ExecutionPolicy Bypass -File scripts/bench_baseline.ps1 `
+#     -SummarizeOnly -Tag <tag>
 
 param(
     [int]$Repeat = 3,
@@ -21,7 +20,6 @@ param(
     [int]$Top = 100,
     [string[]]$Paths = @(),
     [string]$Tag = "",
-    [string]$LightCTsv = "",
     [switch]$SkipBuild,
     [switch]$SummarizeOnly
 )
@@ -54,7 +52,7 @@ if ($Paths.Count -eq 0) {
     )
 }
 
-$outDir = Join-Path $root "target/bench-results/phase0-$Tag"
+$outDir = Join-Path $root "target/bench-results/scan-$Tag"
 $scanVerify = Join-Path $root "target/release/scan_verify.exe"
 $scanBench = Join-Path $root "bench/target/release/scan_bench.exe"
 
@@ -159,7 +157,6 @@ foreach ($file in $benchFiles) {
         PeakRssMb = ""
         Denied    = [string](Get-Field $bench "denied_dirs" "")
         IoErrors  = [string](Get-Field $bench "io_errors" "")
-        Note      = "pure traversal lower bound"
     })
 
     if ($null -ne $verify) {
@@ -177,58 +174,8 @@ foreach ($file in $benchFiles) {
             PeakRssMb = [string](Get-Field $verify "peak_rss_mb" "")
             Denied    = [string](Get-Field $verify "denied" "")
             IoErrors  = [string](Get-Field $verify "io_errors" "")
-            Note      = "FxxkDisk walk backend"
         })
     }
-}
-
-$lightcFile = $LightCTsv
-if ($lightcFile -eq "" -and $SummarizeOnly) {
-    $candidate = Join-Path $outDir "lightc-manual.tsv"
-    if (Test-Path -LiteralPath $candidate) { $lightcFile = $candidate }
-}
-
-if ($lightcFile -ne "" -and (Test-Path -LiteralPath $lightcFile)) {
-    $lightcRows = Import-Csv -LiteralPath $lightcFile -Delimiter "`t" -Encoding UTF8
-    foreach ($lr in $lightcRows) {
-        $first = ([string]$lr.first_ms).Trim()
-        $warm = ([string]$lr.warm_best_ms).Trim()
-        if (($first -notmatch '^\d+$') -and ($warm -notmatch '^\d+$')) { continue }
-        $best = if ($warm -match '^\d+$') { $warm } else { $first }
-        $runs = if ($first -match '^\d+$') { $first } else { "" }
-        $rows.Add([pscustomobject]@{
-            Path      = [string]$lr.path
-            Tool      = "LightC"
-            Repeat    = ""
-            BestMs    = $best
-            MedianMs  = ""
-            WorstMs   = ""
-            RunsMs    = $runs
-            Files     = ""
-            Dirs      = ""
-            Bytes     = ""
-            PeakRssMb = ""
-            Denied    = ""
-            IoErrors  = ""
-            Note      = [string]$lr.notes
-        })
-    }
-}
-
-$templatePath = Join-Path $outDir "lightc-manual.tsv"
-if (-not (Test-Path -LiteralPath $templatePath)) {
-    $lines = @("path`tfirst_ms`twarm_best_ms`tnotes")
-    $pathsFromRows = @(
-        $rows |
-            Where-Object { $_.Tool -eq "scan_verify" } |
-            ForEach-Object { $_.Path } |
-            Select-Object -Unique
-    )
-    foreach ($rowPath in $pathsFromRows) {
-        $lines += "$rowPath`t`t`tLightC 2.19.5; admin=false; round3"
-    }
-    Write-Utf8NoBom $templatePath (($lines -join "`n") + "`n")
-    Write-Host "[lightc] manual timing template: $templatePath"
 }
 
 $rowArray = $rows.ToArray()
@@ -248,6 +195,3 @@ $rowArray |
     Write-Host
 Write-Host "summary.tsv : $summaryTsv"
 Write-Host "summary.json: $summaryJson"
-if ($LightCTsv -ne "" -and -not (Test-Path -LiteralPath $LightCTsv)) {
-    Write-Warning "LightCTsv not found: $LightCTsv"
-}

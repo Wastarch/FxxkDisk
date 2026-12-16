@@ -166,19 +166,21 @@ fn run_once(cfg: &ScanConfig, show_progress: bool) -> Result<RunReport, String> 
     // `wait()` 会消费 handle，因此这里用「轮询进度 + 检查完成」的方式。
     let mut last_files = 0u64;
     while !handle.is_finished() {
-        if let Some(p) = handle.recv_progress_timeout(Duration::from_millis(500)) {
-            if show_progress {
-                let df = p.files.saturating_sub(last_files);
-                println!(
-                    "  {:.1}s  {:>9} 文件  {:>8} 目录  {:>7} 个/秒",
-                    p.elapsed.as_secs_f64(),
-                    p.files,
-                    p.dirs,
-                    df * 2, // 采样间隔 0.5s，乘 2 得每秒速率
-                );
-                last_files = p.files;
-            }
+        let Some(p) = handle.recv_progress_timeout(Duration::from_millis(500)) else {
+            continue;
+        };
+        if !show_progress {
+            continue;
         }
+        let df = p.files.saturating_sub(last_files);
+        println!(
+            "  {:.1}s  {:>9} 文件  {:>8} 目录  {:>7} 个/秒",
+            p.elapsed.as_secs_f64(),
+            p.files,
+            p.dirs,
+            df * 2, // 采样间隔 0.5s，乘 2 得每秒速率
+        );
+        last_files = p.files;
     }
 
     let outcome = handle.wait();
@@ -328,7 +330,7 @@ fn median_ms(times: &[u64]) -> f64 {
     let mut sorted = times.to_vec();
     sorted.sort_unstable();
     let mid = sorted.len() / 2;
-    if sorted.len() % 2 == 0 {
+    if sorted.len().is_multiple_of(2) {
         (sorted[mid - 1] as f64 + sorted[mid] as f64) / 2.0
     } else {
         sorted[mid] as f64
