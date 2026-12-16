@@ -163,7 +163,7 @@ fn main() {
         .unwrap_or_default();
 
     if cfg.as_json {
-        print_json(&cfg.path, &best, cfg.repeat);
+        print_json(&cfg.path, &best, cfg.repeat, &results);
     } else {
         print_report(&cfg.path, &best, &results);
     }
@@ -278,15 +278,31 @@ fn print_report(path: &Path, best: &ScanResult, all: &[ScanResult]) {
     println!("      通常应在 1.5 倍以内完成同等规模的扫描。");
 }
 
-fn print_json(path: &Path, r: &ScanResult, repeat: u32) {
+fn print_json(path: &Path, r: &ScanResult, repeat: u32, all: &[ScanResult]) {
     // 手写 JSON 避免引入 serde 依赖：结构固定，无需序列化框架
     let escaped = path.display().to_string().replace('\\', "\\\\");
+    let runs_ms: Vec<u64> = all
+        .iter()
+        .map(|x| u64::try_from(x.elapsed.as_millis()).unwrap_or(u64::MAX))
+        .collect();
+    let best_ms = u64::try_from(r.elapsed.as_millis()).unwrap_or(u64::MAX);
+    let worst_ms = runs_ms.iter().copied().max().unwrap_or(0);
+    let median_ms = median_ms(&runs_ms);
+    let runs = runs_ms
+        .iter()
+        .map(u64::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
     println!("{{");
     println!("  \"path\": \"{}\",", escaped);
     println!("  \"files\": {},", r.files);
     println!("  \"dirs\": {},", r.dirs);
     println!("  \"bytes\": {},", r.bytes);
-    println!("  \"elapsed_ms\": {},", r.elapsed.as_millis());
+    println!("  \"elapsed_ms\": {},", best_ms);
+    println!("  \"best_ms\": {},", best_ms);
+    println!("  \"median_ms\": {:.1},", median_ms);
+    println!("  \"worst_ms\": {},", worst_ms);
+    println!("  \"runs_ms\": [{}],", runs);
     println!("  \"files_per_sec\": {:.0},", r.files_per_sec());
     println!("  \"mb_per_sec\": {:.2},", r.mb_per_sec());
     println!("  \"denied_dirs\": {},", r.denied);
@@ -294,6 +310,20 @@ fn print_json(path: &Path, r: &ScanResult, repeat: u32) {
     println!("  \"repeat\": {},", repeat);
     println!("  \"debug_build\": {}", cfg!(debug_assertions));
     println!("}}");
+}
+
+fn median_ms(times: &[u64]) -> f64 {
+    if times.is_empty() {
+        return 0.0;
+    }
+    let mut sorted = times.to_vec();
+    sorted.sort_unstable();
+    let mid = sorted.len() / 2;
+    if sorted.len() % 2 == 0 {
+        (sorted[mid - 1] as f64 + sorted[mid] as f64) / 2.0
+    } else {
+        sorted[mid] as f64
+    }
 }
 
 fn human(bytes: u64) -> String {
@@ -366,6 +396,14 @@ mod tests {
         let r = ScanResult::default(); // elapsed 为 0
         assert_eq!(r.files_per_sec(), 0.0);
         assert_eq!(r.mb_per_sec(), 0.0);
+    }
+
+    #[test]
+    fn median_handles_odd_and_even_lengths() {
+        assert_eq!(median_ms(&[]), 0.0);
+        assert_eq!(median_ms(&[42]), 42.0);
+        assert_eq!(median_ms(&[30, 10, 20]), 20.0);
+        assert_eq!(median_ms(&[40, 10, 30, 20]), 25.0);
     }
 
     #[test]
