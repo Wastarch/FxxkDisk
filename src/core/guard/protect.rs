@@ -72,6 +72,30 @@ impl ProtectList {
         list
     }
 
+    /// 从配置里的用户路径列表构建保护名单。
+    ///
+    /// 无效项（空串、盘符根、已被系统保护覆盖的路径）直接忽略；
+    /// 系统硬保护始终保留。用于加载可能被手工编辑过的配置文件。
+    pub fn from_user_paths<I, P>(paths: I) -> Self
+    where
+        I: IntoIterator<Item = P>,
+        P: AsRef<Path>,
+    {
+        let mut list = Self::new();
+        for path in paths {
+            let _ = list.add_user(path.as_ref());
+        }
+        list
+    }
+
+    /// 导出用户自定义保护路径（用于持久化写回配置）。
+    pub fn user_paths(&self) -> Vec<String> {
+        self.user
+            .iter()
+            .map(|(_, p)| p.to_string_lossy().into_owned())
+            .collect()
+    }
+
     /// 判断路径是否受保护。返回最高级别的保护。
     ///
     /// 判定规则：路径命中某保护项，或**位于某保护项之下**都算受保护。
@@ -354,5 +378,44 @@ mod tests {
     fn empty_path_rejected() {
         let mut list = ProtectList::new();
         assert!(list.add_user(Path::new("")).is_err());
+    }
+
+    #[test]
+    fn from_user_paths_keeps_valid_and_skips_invalid() {
+        let windir = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+        let list = ProtectList::from_user_paths([
+            r"D:\MyData".to_string(),
+            String::new(),
+            r"D:\".to_string(),
+            windir,
+            r"d:\mydata".to_string(),
+        ]);
+
+        assert_eq!(list.user_entries().len(), 1);
+        assert_eq!(
+            list.check(Path::new(r"D:\MyData\a.txt")),
+            ProtectionLevel::UserDefined
+        );
+        assert!(list.system_count() > 0, "系统硬保护不能被加载过程丢掉");
+    }
+
+    #[test]
+    fn user_paths_roundtrip() {
+        let mut list = ProtectList::new();
+        list.add_user(Path::new(r"D:\资料\重要")).unwrap();
+        list.add_user(Path::new(r"E:\Backup")).unwrap();
+
+        let exported = list.user_paths();
+        assert_eq!(exported.len(), 2);
+        let reloaded = ProtectList::from_user_paths(exported);
+        assert_eq!(reloaded.user_entries().len(), 2);
+        assert_eq!(
+            reloaded.check(Path::new(r"D:\资料\重要\file.doc")),
+            ProtectionLevel::UserDefined
+        );
+        assert_eq!(
+            reloaded.check(Path::new(r"E:\Backup\sub")),
+            ProtectionLevel::UserDefined
+        );
     }
 }

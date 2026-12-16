@@ -42,7 +42,7 @@ use std::collections::HashMap;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
-use crate::core::guard::{PathGuard, ProtectList};
+use crate::core::guard::{PathGuard, ProtectList, ProtectionLevel};
 
 #[cfg(windows)]
 use crate::core::scan::index::{self, CompactIndex, FLAG_DIR};
@@ -141,6 +141,21 @@ pub struct CleanupCandidate {
     pub path: PathBuf,
     pub size: u64,
     pub category: CandidateCategory,
+}
+
+impl CleanupCandidate {
+    /// 当前保护级别。
+    ///
+    /// UI 层的置灰/不可勾选与引擎删除前拦截必须共用这一判定，
+    /// 避免两层各自实现后出现"能勾选但删不掉"或"能删但界面没拦住"。
+    pub fn protection_level(&self, protect: &ProtectList) -> ProtectionLevel {
+        protect.check(&self.path)
+    }
+
+    /// 该候选是否允许在 UI 中勾选（系统保护与用户自定义保护都不可选）。
+    pub fn is_selectable(&self, protect: &ProtectList) -> bool {
+        !self.protection_level(protect).is_protected()
+    }
 }
 
 /// 清理规则。
@@ -999,6 +1014,38 @@ mod tests {
         assert_eq!(report.skipped[0].reason, SkipReason::NotRegularFile);
         assert!(sub.exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn candidate_selectable_shares_protection_rule_with_engine() {
+        let c = CleanupCandidate {
+            record: 1,
+            path: PathBuf::from(r"C:\CacheData\a.tmp"),
+            size: 1,
+            category: CandidateCategory::CacheDir,
+        };
+
+        let mut protect = ProtectList::new();
+        assert!(c.is_selectable(&protect));
+        assert_eq!(c.protection_level(&protect), ProtectionLevel::None);
+
+        protect.add_user(Path::new(r"C:\CacheData")).unwrap();
+        assert_eq!(
+            c.protection_level(&protect),
+            ProtectionLevel::UserDefined,
+            "UI 置灰判定与引擎删除前校验必须返回同一级别"
+        );
+        assert!(!c.is_selectable(&protect));
+
+        protect.remove_user(Path::new(r"C:\CacheData"));
+        assert!(c.is_selectable(&protect));
+
+        let sys = CleanupCandidate {
+            path: PathBuf::from(r"C:\Windows\System32\drivers\a.sys"),
+            ..c
+        };
+        assert_eq!(sys.protection_level(&protect), ProtectionLevel::System);
+        assert!(!sys.is_selectable(&protect), "系统硬保护不可勾选");
     }
 
     #[test]

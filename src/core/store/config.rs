@@ -15,6 +15,8 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+use crate::core::guard::ProtectList;
+
 /// 应用配置。
 #[derive(Debug, Clone, PartialEq)]
 pub struct AppConfig {
@@ -143,6 +145,54 @@ impl AppConfig {
 
         Ok(cfg)
     }
+
+    /// 用配置里的 `protect_paths` 构建保护名单（系统硬保护 + 用户项）。
+    ///
+    /// 配置可能被手工编辑：无效路径被忽略，但不影响系统硬保护和其余有效项。
+    pub fn protect_list(&self) -> ProtectList {
+        ProtectList::from_user_paths(self.protect_paths.iter().map(PathBuf::from))
+    }
+
+    /// 用保护名单的用户项覆盖 `protect_paths`（不落盘，需再调用 [`Self::save`]）。
+    pub fn set_protect_list(&mut self, list: &ProtectList) {
+        self.protect_paths = list.user_paths();
+    }
+}
+
+/// 从配置文件加载保护名单；配置不存在或损坏时回退默认配置（仍保留系统硬保护）。
+pub fn load_protect_list(config_path: &Path) -> ProtectList {
+    AppConfig::load_or_default(config_path).protect_list()
+}
+
+/// 把保护名单的用户项保存进配置文件，保留其他配置字段。
+pub fn save_protect_list(config_path: &Path, list: &ProtectList) -> Result<(), String> {
+    let mut cfg = AppConfig::load_or_default(config_path);
+    cfg.set_protect_list(list);
+    cfg.save(config_path)
+}
+
+/// 添加一条用户保护路径并落盘。返回是否实际新增（重复/系统已覆盖返回 `false`）。
+pub fn add_protect_path(config_path: &Path, target: &Path) -> Result<bool, String> {
+    let mut cfg = AppConfig::load_or_default(config_path);
+    let mut list = cfg.protect_list();
+    let added = list.add_user(target)?;
+    if added {
+        cfg.set_protect_list(&list);
+        cfg.save(config_path)?;
+    }
+    Ok(added)
+}
+
+/// 移除一条用户保护路径并落盘。返回是否实际移除。
+pub fn remove_protect_path(config_path: &Path, target: &Path) -> Result<bool, String> {
+    let mut cfg = AppConfig::load_or_default(config_path);
+    let mut list = cfg.protect_list();
+    let removed = list.remove_user(target);
+    if removed {
+        cfg.set_protect_list(&list);
+        cfg.save(config_path)?;
+    }
+    Ok(removed)
 }
 
 /// 把字符串数组序列化为 JSON 数组，正确转义反斜杠与引号。
@@ -456,5 +506,89 @@ mod tests {
         let json = cfg.to_json();
         let parsed = AppConfig::parse(&json).unwrap();
         assert_eq!(parsed.exclude_paths[0], r"D:\我的文件\临时");
+    }
+
+    #[test]
+    fn protect_list_roundtrip_through_config_preserves_other_fields() {
+        let p = temp_path("protect_roundtrip");
+        let _ = fs::remove_file(&p);
+
+        AppConfig {
+            threads: 4,
+            top_n: 50,
+            ..Default::default()
+        }
+        .save(&p)
+        .unwrap();
+
+        let mut list = ProtectList::new();
+        assert!(list.add_user(Path::new(r"D:\Keep")).unwrap());
+        save_protect_list(&p, &list).unwrap();
+
+        let cfg = AppConfig::load_or_default(&p);
+        assert_eq!(cfg.threads, 4, "保存保护名单不能改掉其他配置");
+        assert_eq!(cfg.top_n, 50);
+        assert_eq!(cfg.protect_paths, vec![r"D:\Keep"]);
+
+        let loaded = load_protect_list(&p);
+        assert_eq!(
+            loaded.check(Path::new(r"D:\Keep\sub\a.txt")),
+            crate::core::guard::ProtectionLevel::UserDefined
+        );
+        assert!(loaded.system_count() > 0, "系统硬保护始终存在");
+
+        let _ = fs::remove_file(&p);
+    }
+
+    #[test]
+    fn add_and_remove_protect_path_persist() {
+        let p = temp_path("protect_mutate");
+        let _ = fs::remove_file(&p);
+
+        assert!(add_protect_path(&p, Path::new(r"D:\Keep")).unwrap());
+        assert!(
+            !add_protect_path(&p, Path::new(r"d:\keep")).unwrap(),
+            "重复路径不应重复写入"
+        );
+        assert_eq!(load_protect_list(&p).user_entries().len(), 1);
+
+        assert!(remove_protect_path(&p, Path::new(r"D:\Keep")).unwrap());
+        assert!(!remove_protect_path(&p, Path::new(r"D:\Keep")).unwrap());
+        assert!(load_protect_list(&p).user_entries().is_empty());
+
+        let _ = fs::remove_file(&p);
+    }
+
+    #[test]
+    fn invalid_protect_entries_in_config_are_ignored() {
+        let p = temp_path("protect_invalid");
+        let _ = fs::remove_file(&p);
+        fs::write(
+            &p,
+            r#"{ "protect_paths": ["D:\\", "", "D:\\Good", "D:\\Good"] }"#,
+        )
+        .unwrap();
+
+        let list = load_protect_list(&p);
+        assert_eq!(list.user_entries().len(), 1);
+        assert_eq!(
+            list.check(Path::new(r"D:\Good\x")),
+            crate::core::guard::ProtectionLevel::UserDefined
+        );
+        assert!(list.system_count() > 0);
+
+        let _ = fs::remove_file(&p);
+    }
+
+    #[test]
+    fn add_protect_path_rejects_drive_root_without_writing() {
+        let p = temp_path("protect_root");
+        let _ = fs::remove_file(&p);
+
+        let err = add_protect_path(&p, Path::new(r"D:\")).unwrap_err();
+        assert!(err.contains("盘符根"), "{err}");
+        assert!(!p.exists(), "校验失败时不应创建/改写配置");
+
+        let _ = fs::remove_file(&p);
     }
 }

@@ -18,14 +18,15 @@ use fxxk_disk::core::cleanup::{
     self, CleanupRules, DeleteMode, DeleteReport, PERMANENT_CONFIRM_PHRASE,
     PermanentDeleteConfirmation, Selection,
 };
-use fxxk_disk::core::guard::{PathGuard, ProtectList};
-use fxxk_disk::core::store::audit;
+use fxxk_disk::core::guard::PathGuard;
+use fxxk_disk::core::store::{AppConfig, audit};
 
 struct Config {
     path: PathBuf,
     execute: bool,
     mode: DeleteMode,
     audit_path: Option<PathBuf>,
+    config_path: PathBuf,
     under: Option<PathBuf>,
     limit: Option<usize>,
     large_bytes: Option<u64>,
@@ -38,6 +39,7 @@ fn parse() -> Result<Config, String> {
         execute: false,
         mode: DeleteMode::RecycleBin,
         audit_path: None,
+        config_path: AppConfig::default_path(),
         under: None,
         limit: None,
         large_bytes: None,
@@ -55,6 +57,7 @@ fn parse() -> Result<Config, String> {
                 confirm_permanent = Some(args.next().ok_or("--confirm-permanent 需要确认短语")?);
             }
             "--audit" => cfg.audit_path = Some(PathBuf::from(args.next().ok_or("--audit 需要值")?)),
+            "--config" => cfg.config_path = PathBuf::from(args.next().ok_or("--config 需要值")?),
             "--under" => cfg.under = Some(PathBuf::from(args.next().ok_or("--under 需要值")?)),
             "--limit" => {
                 let v = args.next().ok_or("--limit 需要值")?;
@@ -70,7 +73,7 @@ fn parse() -> Result<Config, String> {
             }
             "-h" | "--help" => {
                 println!(
-                    "用法: clean_verify [--path <卷根>] [--under <目录>] [--limit N] [--large-bytes N] [--execute] [--permanent --confirm-permanent <短语>] [--audit <jsonl>]"
+                    "用法: clean_verify [--path <卷根>] [--under <目录>] [--limit N] [--large-bytes N] [--execute] [--permanent --confirm-permanent <短语>] [--audit <jsonl>] [--config <json>]"
                 );
                 println!(
                     "  --execute 默认移入回收站；--permanent 需配合 --confirm-permanent \"{PERMANENT_CONFIRM_PHRASE}\""
@@ -78,6 +81,10 @@ fn parse() -> Result<Config, String> {
                 println!(
                     "  --audit 指定审计日志路径（默认 {}）",
                     audit::default_path().display()
+                );
+                println!(
+                    "  --config 指定配置文件以加载用户保护名单（默认 {}）",
+                    AppConfig::default_path().display()
                 );
                 std::process::exit(0);
             }
@@ -169,7 +176,7 @@ fn main() {
         }
     };
 
-    let protect = ProtectList::new();
+    let protect = AppConfig::load_or_default(&cfg.config_path).protect_list();
     let rules = CleanupRules {
         large_file_min_bytes: cfg.large_bytes,
         ..Default::default()
@@ -183,6 +190,12 @@ fn main() {
         }
     };
     println!("卷根: {}", cfg.path.display());
+    println!("配置文件: {}", cfg.config_path.display());
+    println!(
+        "保护名单: 系统 {} 项 + 用户 {} 项",
+        protect.system_count(),
+        protect.user_entries().len()
+    );
     println!("删除方式: {}", cfg.mode.label());
     println!("缓存目录规则数: {}", rules.cache_dirs.len());
     println!(

@@ -9,4 +9,6 @@ pub mod audit;
 pub mod config;
 
 pub use audit::AuditRecord;
-pub use config::AppConfig;
+pub use config::{
+    AppConfig, add_protect_path, load_protect_list, remove_protect_path, save_protect_list,
+};
