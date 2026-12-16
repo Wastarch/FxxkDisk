@@ -38,9 +38,20 @@ use super::index::{CompactIndex, IndexMeta, NewEntry};
 use super::types::{ScanIssue, ScanOutcome, ScanProgress};
 use super::{ScanBackend, ScanConfig, ScanHandle, spawn_handle};
 
-/// MFT 扫描使用的分块大小。64KiB 是 ntfs-ng 示例的默认值，
-/// 对 1024 字节的记录约 64 条一块，并行粒度与开销的平衡点。
-const CHUNK_BYTES: usize = 64 * 1024;
+/// 读取整型环境变量（参数调优用）。
+fn env_usize(name: &str) -> Option<usize> {
+    std::env::var(name).ok()?.trim().parse::<usize>().ok()
+}
+
+/// 读取布尔环境变量（1/true/yes/on 为真）。
+fn env_bool(name: &str) -> bool {
+    std::env::var(name).is_ok_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
+}
 
 /// 增量重放允许的最大 USN 记录数；超过则直接回退全量（更快也更稳）。
 const MAX_USN_RECORDS: usize = 100_000;
@@ -119,9 +130,24 @@ fn run_mft(
     let root = cfg.roots[0].clone();
     let dev_path = device_path(&root);
 
+    let trace = env_bool("FXXKDISK_CACHE_TRACE");
+    let t_start = Instant::now();
+    // Phase 4：介质感知默认参数（NVMe/SSD 大块高并发；HDD 降并发小块防寻道风暴）
+    let media = drive_char(&root)
+        .map(crate::platform::windows::media::detect_media)
+        .unwrap_or(crate::platform::windows::media::MediaKind::Unknown);
+    let chunk_bytes = env_usize("FXXKDISK_MFT_CHUNK_KB")
+        .map(|kb| kb.saturating_mul(1024))
+        .unwrap_or_else(|| media.mft_chunk_bytes())
+        .max(4096);
+    let mft_threads = env_usize("FXXKDISK_MFT_THREADS")
+        .unwrap_or_else(|| media.mft_threads(cfg.threads))
+        .max(1);
+    let unbuffered = env_bool("FXXKDISK_MFT_UNBUFFERED");
+
     // 打开设备失败不是 panic 理由：返回 degraded 哨兵，由门面回退 Walk。
     let options = DeviceOptions {
-        unbuffered: false,
+        unbuffered,
         ..DeviceOptions::default()
     };
     let device = match Device::open(&dev_path, options) {
@@ -138,6 +164,7 @@ fn run_mft(
     }
     let mft = volume.mft();
     let total_records = mft.records();
+    let t_open = t_start.elapsed();
 
     // 进度：chunk 回调只更新已处理记录数；独立线程按周期采样推给 UI。
     let processed = Arc::new(AtomicU64::new(0));
@@ -164,9 +191,7 @@ fn run_mft(
     };
 
     // 扫描：observe 在每个 chunk 完成时于调用线程触发。
-    let scan = Scan::new(mft)
-        .threads(cfg.threads.max(1))
-        .chunk_bytes(CHUNK_BYTES);
+    let scan = Scan::new(mft).threads(mft_threads).chunk_bytes(chunk_bytes);
     let cancel_w = Arc::clone(&cancel);
     let pause_w = Arc::clone(&pause);
     let processed_w = Arc::clone(&processed);
@@ -190,6 +215,7 @@ fn run_mft(
         Ok(u) => u,
         Err(e) => return backend_failed(&format!("MFT 扫描失败: {e}")),
     };
+    let t_scan = t_start.elapsed();
 
     // 由 Usage 生成紧凑索引（与后续增量共用同一份结构）。
     let meta = match cache_ctx {
@@ -228,9 +254,11 @@ fn run_mft(
     // 否则全量扫描峰值内存 = Usage + 索引 + 建树临时结构。
     drop(usage);
 
+    let t_index = t_start.elapsed();
     let mut outcome = super::index::build_outcome(&idx, &cfg, mft.problems());
     outcome.progress.elapsed = started.elapsed();
     outcome.cancelled = cancel.load(Ordering::Acquire);
+    let t_outcome = t_start.elapsed();
 
     // 落盘索引供下次增量。
     // 游标用「扫描开始前」的 next_usn：扫描期间的变更不在本次结果里，
@@ -243,6 +271,21 @@ fn run_mft(
         if let Err(e) = super::index::save(&path, &idx) {
             eprintln!("[mft] 索引落盘失败（不影响本次结果）: {e}");
         }
+    }
+    let t_save = t_start.elapsed();
+    if trace {
+        eprintln!(
+            "[mft] 全量阶段: media={} chunk={}KB threads={} unbuffered={} | open={:?} scan={:?} index={:?} outcome={:?} save={:?}",
+            media.label(),
+            chunk_bytes / 1024,
+            mft_threads,
+            unbuffered,
+            t_open,
+            t_scan.saturating_sub(t_open),
+            t_index.saturating_sub(t_scan),
+            t_outcome.saturating_sub(t_index),
+            t_save.saturating_sub(t_outcome)
+        );
     }
     outcome
 }
