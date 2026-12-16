@@ -4,6 +4,7 @@
 
 pub mod fileid;
 pub mod media;
+pub mod recycle;
 pub mod shell;
 pub mod usn;
 pub mod volume;

@@ -28,6 +28,15 @@
 //! 需要显式开启。用户不可重建的数据不在默认白名单内。
 //!
 //! 索引文件自身（位于 %TEMP% 的 `fxxk-index-*.idx`）永远不作为候选。
+//!
+//! # 删除方式（D7）
+//!
+//! 默认 [`DeleteMode::RecycleBin`]：逐条调用 Windows 回收站 API
+//! （`SHFileOperationW` + `FOF_ALLOWUNDO`），仅本地可回收卷可用，
+//! 失败按原因分类，不静默回退永久删除。
+//!
+//! [`DeleteMode::Permanent`] 是高风险独立选项，必须携带
+//! [`PermanentDeleteConfirmation`] 才能构造。
 
 use std::collections::HashMap;
 use std::io::ErrorKind;
@@ -60,6 +69,59 @@ impl CandidateCategory {
             CandidateCategory::CacheDir => "可重建缓存",
             CandidateCategory::LargeFile => "大文件",
         }
+    }
+}
+
+/// 永久删除确认短语（CLI / 文本确认共用）。
+pub const PERMANENT_CONFIRM_PHRASE: &str = "我确认永久删除";
+
+/// 永久删除确认凭据。
+///
+/// 字段私有：调用方只能通过显式确认构造，避免把 `Permanent` 当成普通布尔参数误传。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PermanentDeleteConfirmation(());
+
+impl PermanentDeleteConfirmation {
+    /// UI 勾选「我了解不可恢复」时构造。
+    pub fn acknowledge_unrecoverable() -> Self {
+        Self(())
+    }
+
+    /// CLI / 文本输入确认短语时构造。
+    pub fn from_phrase(input: &str) -> Result<Self, String> {
+        if input.trim() == PERMANENT_CONFIRM_PHRASE {
+            Ok(Self(()))
+        } else {
+            Err(format!(
+                "确认短语不匹配，请输入「{PERMANENT_CONFIRM_PHRASE}」"
+            ))
+        }
+    }
+}
+
+/// 删除方式（D7）。默认移入回收站。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DeleteMode {
+    #[default]
+    RecycleBin,
+    Permanent(PermanentDeleteConfirmation),
+}
+
+impl DeleteMode {
+    /// 永久删除只能携带显式确认凭据构造。
+    pub fn permanent(confirm: PermanentDeleteConfirmation) -> Self {
+        Self::Permanent(confirm)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::RecycleBin => "移入回收站",
+            Self::Permanent(_) => "永久删除",
+        }
+    }
+
+    pub fn is_permanent(self) -> bool {
+        matches!(self, Self::Permanent(_))
     }
 }
 
@@ -179,6 +241,10 @@ pub enum SkipReason {
     SharingViolation,
     /// 无权限删除
     AccessDenied,
+    /// 当前卷不支持回收站（网络盘/光驱等），不会降级为永久删除
+    RecycleUnavailable,
+    /// 操作被取消或中止
+    Aborted,
 }
 
 impl SkipReason {
@@ -194,6 +260,8 @@ impl SkipReason {
             SkipReason::VerifyFailed => "无法校验身份",
             SkipReason::SharingViolation => "文件被占用",
             SkipReason::AccessDenied => "无权限",
+            SkipReason::RecycleUnavailable => "回收站不可用",
+            SkipReason::Aborted => "操作被中止",
         }
     }
 }
@@ -218,11 +286,13 @@ pub struct DeleteFailure {
 pub struct DeleteReport {
     /// true = 只做校验不真删（succeeded/freed_bytes 表示"通过校验、将会删除/释放"）
     pub dry_run: bool,
+    /// 本次删除方式；默认移入回收站
+    pub mode: DeleteMode,
     /// 传入的候选总数
     pub targets: u64,
     /// 通过校验收到的候选数：实际删除数（或 dry_run 下的"将删除数"）
     pub succeeded: u64,
-    /// 释放（或 dry_run 下将释放）的字节数
+    /// 从原位置移除的字节数（回收站模式下需清空回收站后才真正释放空间）
     pub freed_bytes: u64,
     pub skipped: Vec<DeleteSkip>,
     pub failed: Vec<DeleteFailure>,
@@ -476,18 +546,61 @@ fn classify_delete_error(e: &std::io::Error) -> Option<SkipReason> {
     }
 }
 
+/// 把回收站平台错误分类为跳过原因或失败明细；绝不吞错、也不回退永久删除。
+fn record_platform_delete_error(
+    report: &mut DeleteReport,
+    path: PathBuf,
+    err: crate::platform::PlatformError,
+) {
+    use crate::platform::PlatformError;
+
+    let (reason, detail) = match err {
+        PlatformError::NotFound => (Some(SkipReason::NotFound), "文件已不存在".to_string()),
+        PlatformError::AccessDenied => (Some(SkipReason::AccessDenied), "无权限移入回收站".into()),
+        PlatformError::Unsupported(message) => (Some(SkipReason::RecycleUnavailable), message),
+        PlatformError::Os { code, message } => match code {
+            2 | 3 => (Some(SkipReason::NotFound), message),
+            5 | 0x78 => (Some(SkipReason::AccessDenied), message),
+            32 => (Some(SkipReason::SharingViolation), message),
+            0x75 => (Some(SkipReason::Aborted), message),
+            _ => (None, message),
+        },
+    };
+
+    match reason {
+        Some(reason) => report.skipped.push(DeleteSkip {
+            path,
+            reason,
+            detail,
+        }),
+        None => report.failed.push(DeleteFailure {
+            path,
+            message: detail,
+        }),
+    }
+}
+
+fn record_delete_success(report: &mut DeleteReport, size: u64) {
+    report.succeeded += 1;
+    report.freed_bytes = report.freed_bytes.saturating_add(size);
+}
+
 /// 二次校验并删除候选。`dry_run` 为 true 时只做全套校验、不真删，
 /// 报告中 `succeeded` / `freed_bytes` 表示"通过校验、将会删除/释放"。
 ///
-/// `scope_root` 是允许删除的边界（通常为卷根）；候选路径必须位于其下。
+/// `scope_root` 是允许删除的边界（通常为卷根）；候选路径必须位于其下，
+/// 因此候选与清理根天然同卷。`mode` 默认 [`DeleteMode::RecycleBin`]；
+/// 永久删除必须携带 [`PermanentDeleteConfirmation`]。
 pub fn delete_candidates(
     candidates: &[CleanupCandidate],
     scope_root: &Path,
     protect: &ProtectList,
+    mode: DeleteMode,
     dry_run: bool,
 ) -> DeleteReport {
     let mut report = DeleteReport {
         dry_run,
+        mode,
         targets: candidates.len() as u64,
         ..Default::default()
     };
@@ -594,26 +707,28 @@ pub fn delete_candidates(
 
         // 6. 通过校验
         if dry_run {
-            report.succeeded += 1;
-            report.freed_bytes = report.freed_bytes.saturating_add(c.size);
+            record_delete_success(&mut report, c.size);
             continue;
         }
 
-        match std::fs::remove_file(&normalized) {
-            Ok(()) => {
-                report.succeeded += 1;
-                report.freed_bytes = report.freed_bytes.saturating_add(c.size);
-            }
-            Err(e) => match classify_delete_error(&e) {
-                Some(reason) => report.skipped.push(DeleteSkip {
-                    path: normalized,
-                    reason,
-                    detail: e.to_string(),
-                }),
-                None => report.failed.push(DeleteFailure {
-                    path: normalized,
-                    message: e.to_string(),
-                }),
+        match mode {
+            DeleteMode::RecycleBin => match crate::platform::recycle_file(&normalized) {
+                Ok(()) => record_delete_success(&mut report, c.size),
+                Err(e) => record_platform_delete_error(&mut report, normalized, e),
+            },
+            DeleteMode::Permanent(_) => match std::fs::remove_file(&normalized) {
+                Ok(()) => record_delete_success(&mut report, c.size),
+                Err(e) => match classify_delete_error(&e) {
+                    Some(reason) => report.skipped.push(DeleteSkip {
+                        path: normalized,
+                        reason,
+                        detail: e.to_string(),
+                    }),
+                    None => report.failed.push(DeleteFailure {
+                        path: normalized,
+                        message: e.to_string(),
+                    }),
+                },
             },
         }
     }
@@ -642,6 +757,11 @@ mod tests {
     #[cfg(windows)]
     fn protect() -> ProtectList {
         ProtectList::new()
+    }
+
+    #[cfg(windows)]
+    fn permanent_mode() -> DeleteMode {
+        DeleteMode::permanent(PermanentDeleteConfirmation::acknowledge_unrecoverable())
     }
 
     #[cfg(windows)]
@@ -730,7 +850,7 @@ mod tests {
         std::fs::write(&b, b"hello").unwrap();
 
         let cands = vec![candidate_for(&a, 3), candidate_for(&b, 5)];
-        let report = delete_candidates(&cands, &dir, &protect(), false);
+        let report = delete_candidates(&cands, &dir, &protect(), permanent_mode(), false);
         assert_eq!(report.succeeded, 2);
         assert_eq!(report.freed_bytes, 8);
         assert!(report.skipped.is_empty(), "{:?}", report.skipped);
@@ -747,8 +867,9 @@ mod tests {
         let a = dir.join("a.txt");
         std::fs::write(&a, b"12345").unwrap();
         let cands = vec![candidate_for(&a, 5)];
-        let report = delete_candidates(&cands, &dir, &protect(), true);
+        let report = delete_candidates(&cands, &dir, &protect(), DeleteMode::RecycleBin, true);
         assert!(report.dry_run);
+        assert_eq!(report.mode, DeleteMode::RecycleBin);
         assert_eq!(report.succeeded, 1);
         assert_eq!(report.freed_bytes, 5);
         assert!(a.exists(), "dry_run 不能真的删除");
@@ -780,7 +901,13 @@ mod tests {
             category: CandidateCategory::CacheDir,
         };
 
-        let report = delete_candidates(&[c_size, c_id, c_missing], &dir, &protect(), false);
+        let report = delete_candidates(
+            &[c_size, c_id, c_missing],
+            &dir,
+            &protect(),
+            DeleteMode::RecycleBin,
+            false,
+        );
         assert_eq!(report.succeeded, 0);
         assert_eq!(report.skipped.len(), 3);
         assert!(
@@ -819,14 +946,26 @@ mod tests {
         // 保护该文件
         let mut p = ProtectList::new();
         p.add_user(&a).unwrap();
-        let report = delete_candidates(std::slice::from_ref(&c), &dir, &p, false);
+        let report = delete_candidates(
+            std::slice::from_ref(&c),
+            &dir,
+            &p,
+            DeleteMode::RecycleBin,
+            false,
+        );
         assert_eq!(report.succeeded, 0);
         assert_eq!(report.skipped[0].reason, SkipReason::Protected);
         assert!(a.exists());
 
         // 超出 scope_root
         let other = work_dir("guard-scope");
-        let report2 = delete_candidates(std::slice::from_ref(&c), &other, &protect(), false);
+        let report2 = delete_candidates(
+            std::slice::from_ref(&c),
+            &other,
+            &protect(),
+            DeleteMode::RecycleBin,
+            false,
+        );
         assert_eq!(report2.succeeded, 0);
         assert_eq!(report2.skipped[0].reason, SkipReason::OutOfScope);
         assert!(a.exists());
@@ -848,10 +987,90 @@ mod tests {
             size: 0,
             category: CandidateCategory::CacheDir,
         };
-        let report = delete_candidates(&[c], &dir, &protect(), false);
+        let report = delete_candidates(&[c], &dir, &protect(), DeleteMode::RecycleBin, false);
         assert_eq!(report.skipped[0].reason, SkipReason::NotRegularFile);
         assert!(sub.exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn delete_mode_defaults_to_recycle_bin_and_permanent_requires_confirmation() {
+        assert_eq!(DeleteMode::default(), DeleteMode::RecycleBin);
+        assert_eq!(DeleteMode::RecycleBin.label(), "移入回收站");
+        assert!(!DeleteMode::RecycleBin.is_permanent());
+
+        let err = PermanentDeleteConfirmation::from_phrase("随便").unwrap_err();
+        assert!(err.contains(PERMANENT_CONFIRM_PHRASE), "{err}");
+
+        let by_phrase = PermanentDeleteConfirmation::from_phrase(PERMANENT_CONFIRM_PHRASE).unwrap();
+        let mode = DeleteMode::permanent(by_phrase);
+        assert!(mode.is_permanent());
+        assert_eq!(mode.label(), "永久删除");
+        assert_eq!(
+            DeleteMode::permanent(PermanentDeleteConfirmation::acknowledge_unrecoverable()),
+            mode
+        );
+    }
+
+    #[test]
+    fn recycle_errors_are_classified_not_swallowed() {
+        use crate::platform::PlatformError;
+
+        let mut report = DeleteReport {
+            mode: DeleteMode::RecycleBin,
+            ..Default::default()
+        };
+        record_platform_delete_error(
+            &mut report,
+            PathBuf::from(r"C:\a"),
+            PlatformError::Unsupported("网络盘不支持回收站".into()),
+        );
+        record_platform_delete_error(
+            &mut report,
+            PathBuf::from(r"C:\b"),
+            PlatformError::Os {
+                code: 0x78,
+                message: "安全设置拒绝访问源文件".into(),
+            },
+        );
+        record_platform_delete_error(
+            &mut report,
+            PathBuf::from(r"C:\c"),
+            PlatformError::Os {
+                code: 32,
+                message: "文件正在被占用".into(),
+            },
+        );
+        record_platform_delete_error(
+            &mut report,
+            PathBuf::from(r"C:\d"),
+            PlatformError::Os {
+                code: 0x402,
+                message: "SHFileOperation 失败（错误码 0x402）".into(),
+            },
+        );
+
+        assert_eq!(report.skipped.len(), 3);
+        assert!(
+            report
+                .skipped
+                .iter()
+                .any(|s| s.reason == SkipReason::RecycleUnavailable)
+        );
+        assert!(
+            report
+                .skipped
+                .iter()
+                .any(|s| s.reason == SkipReason::AccessDenied)
+        );
+        assert!(
+            report
+                .skipped
+                .iter()
+                .any(|s| s.reason == SkipReason::SharingViolation)
+        );
+        assert_eq!(report.failed.len(), 1, "未知返回码必须进入失败明细");
+        assert!(report.failed[0].message.contains("0x402"));
     }
 
     #[test]

@@ -1,23 +1,29 @@
 //! 清理引擎验证工具（Phase 5）。
 //!
 //! 用**已落盘的紧凑索引**定位清理候选，做删除前二次校验；
-//! 默认 dry-run（只校验不删除），`--execute` 才真正删除。
+//! 默认 dry-run（只校验不删除），`--execute` 才真正执行。
+//! 执行时默认移入回收站；永久删除必须同时传入 `--permanent` 与确认短语。
 //!
 //! 用法：
 //! ```text
 //! clean_verify --path "C:/"                          # dry-run 列出候选并通过校验
 //! clean_verify --path "C:/" --under "C:/Users/x/AppData/Local/Temp/fxxk-test" --execute
 //! clean_verify --path "C:/" --large-bytes 1000000000 # 追加"大文件"规则
+//! clean_verify --path "C:/" --execute --permanent --confirm-permanent "我确认永久删除"
 //! ```
 
 use std::path::PathBuf;
 
-use fxxk_disk::core::cleanup::{self, CleanupRules, DeleteReport, Selection};
+use fxxk_disk::core::cleanup::{
+    self, CleanupRules, DeleteMode, DeleteReport, PERMANENT_CONFIRM_PHRASE,
+    PermanentDeleteConfirmation, Selection,
+};
 use fxxk_disk::core::guard::{PathGuard, ProtectList};
 
 struct Config {
     path: PathBuf,
     execute: bool,
+    mode: DeleteMode,
     under: Option<PathBuf>,
     limit: Option<usize>,
     large_bytes: Option<u64>,
@@ -28,16 +34,23 @@ fn parse() -> Result<Config, String> {
     let mut cfg = Config {
         path: PathBuf::from("C:/"),
         execute: false,
+        mode: DeleteMode::RecycleBin,
         under: None,
         limit: None,
         large_bytes: None,
         list: 15,
     };
+    let mut permanent = false;
+    let mut confirm_permanent: Option<String> = None;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
             "--path" => cfg.path = PathBuf::from(args.next().ok_or("--path 需要值")?),
             "--execute" => cfg.execute = true,
+            "--permanent" => permanent = true,
+            "--confirm-permanent" => {
+                confirm_permanent = Some(args.next().ok_or("--confirm-permanent 需要确认短语")?);
+            }
             "--under" => cfg.under = Some(PathBuf::from(args.next().ok_or("--under 需要值")?)),
             "--limit" => {
                 let v = args.next().ok_or("--limit 需要值")?;
@@ -53,13 +66,27 @@ fn parse() -> Result<Config, String> {
             }
             "-h" | "--help" => {
                 println!(
-                    "用法: clean_verify [--path <卷根>] [--under <目录>] [--limit N] [--large-bytes N] [--execute]"
+                    "用法: clean_verify [--path <卷根>] [--under <目录>] [--limit N] [--large-bytes N] [--execute] [--permanent --confirm-permanent <短语>]"
+                );
+                println!(
+                    "  --execute 默认移入回收站；--permanent 需配合 --confirm-permanent \"{PERMANENT_CONFIRM_PHRASE}\""
                 );
                 std::process::exit(0);
             }
             other => return Err(format!("未知参数: {other}")),
         }
     }
+
+    if permanent {
+        let phrase = confirm_permanent.as_deref().ok_or_else(|| {
+            format!("--permanent 需要 --confirm-permanent \"{PERMANENT_CONFIRM_PHRASE}\"")
+        })?;
+        let token = PermanentDeleteConfirmation::from_phrase(phrase)?;
+        cfg.mode = DeleteMode::permanent(token);
+    } else if confirm_permanent.is_some() {
+        return Err("--confirm-permanent 只能与 --permanent 一起使用".into());
+    }
+
     Ok(cfg)
 }
 
@@ -79,20 +106,24 @@ fn human(bytes: u64) -> String {
 }
 
 fn print_report(r: &DeleteReport, list: usize) {
-    let mode = if r.dry_run {
-        "dry-run（未删除，仅校验）"
+    let title = if r.dry_run {
+        format!("dry-run（未删除，仅校验；计划：{}）", r.mode.label())
     } else {
-        "执行删除"
+        r.mode.label().to_string()
     };
-    println!("\n--- {mode} ---");
+    println!("\n--- {title} ---");
     println!("  传入候选      {:>10}", r.targets);
+    let done_label = if r.dry_run {
+        "通过校验"
+    } else {
+        match r.mode {
+            DeleteMode::RecycleBin => "已移入回收站",
+            DeleteMode::Permanent(_) => "已永久删除",
+        }
+    };
     println!(
         "  {}  {:>10}  ({})",
-        if r.dry_run {
-            "通过校验"
-        } else {
-            "已删除"
-        },
+        done_label,
         r.succeeded,
         human(r.freed_bytes)
     );
@@ -144,6 +175,7 @@ fn main() {
         }
     };
     println!("卷根: {}", cfg.path.display());
+    println!("删除方式: {}", cfg.mode.label());
     println!("缓存目录规则数: {}", rules.cache_dirs.len());
     println!(
         "索引定位候选: {} 个 / {}（保护名单跳过 {}，索引自身跳过 {}）",
@@ -185,10 +217,13 @@ fn main() {
         );
     }
 
-    let report = cleanup::delete_candidates(&sel.candidates, &cfg.path, &protect, !cfg.execute);
+    let report =
+        cleanup::delete_candidates(&sel.candidates, &cfg.path, &protect, cfg.mode, !cfg.execute);
     print_report(&report, cfg.list);
 
     if !cfg.execute {
-        println!("\n（dry-run：未删除任何文件；加 --execute 才会真正删除）");
+        println!(
+            "\n（dry-run：未删除任何文件；加 --execute 才执行，默认移入回收站；永久删除需 --permanent --confirm-permanent \"{PERMANENT_CONFIRM_PHRASE}\"）"
+        );
     }
 }

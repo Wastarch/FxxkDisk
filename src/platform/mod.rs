@@ -76,6 +76,8 @@ pub enum PlatformError {
     AccessDenied,
     /// 路径不存在
     NotFound,
+    /// 当前平台或卷不支持该操作
+    Unsupported(String),
     /// 其他系统错误，附带原始错误码
     Os { code: u32, message: String },
 }
@@ -107,5 +109,23 @@ pub fn reveal(path: &std::path::Path) -> Result<(), String> {
     {
         let _ = path;
         Err("当前平台暂不支持在文件管理器中定位路径".to_string())
+    }
+}
+
+/// 把单个普通文件移入回收站（D7 默认删除方式）。
+///
+/// 只在本地固定/可移动卷上尝试；网络盘、光驱等由平台层直接拒绝，
+/// 绝不回退为永久删除。调用方负责前置校验与最终失败分类。
+pub fn recycle_file(path: &std::path::Path) -> Result<(), PlatformError> {
+    #[cfg(windows)]
+    {
+        windows::recycle::recycle_file(path)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        Err(PlatformError::Unsupported(
+            "当前平台暂不支持回收站".to_string(),
+        ))
     }
 }
