@@ -1,3 +1,872 @@
-//! 清理规则（M3 实现）。
+//! 清理引擎（Phase 5）：基于索引定位候选 → 二次校验 → 删除。
 //!
-//! 计划承载：`CleanupRule` trait、各分类清理实现、删除执行器。
+//! # 为什么"基于索引"
+//!
+//! 清理阶段**不重新遍历目录**：直接加载扫描落盘的紧凑索引
+//! （[`crate::core::scan::index`]），用条目里的父链解析完整路径，
+//! 按规则（已知可重建缓存目录 / 可选的大文件阈值）选出候选。
+//!
+//! # 安全边界
+//!
+//! 索引是**快照**，可能已经过期（文件被删、改、换名，甚至记录号被复用）。
+//! 所以删除前必须二次校验，任一不符就跳过而不是删：
+//!
+//! 1. 路径必须在允许的卷根内（规范化 + 组件级包含，防 `..` 穿越）
+//! 2. 保护名单（[`ProtectList`]）再次校验 —— 不信任候选阶段的结果
+//! 3. 仍是普通文件（非目录、非符号链接/重解析点）
+//! 4. 当前大小 == 索引记录的大小
+//! 5. Windows：当前 File ID（FRN 低 48 位）== 索引记录的 record 号
+//!    （确认路径仍指向扫描时的那个文件，而非被复用记录号的其他文件）
+//! 6. 删除失败按系统错误码分类：共享冲突（32）/ 无权限（5）等记为跳过，
+//!    不当作删除成功
+//!
+//! # 默认规则
+//!
+//! 默认只把「已知可重建缓存目录」内的文件列为候选（%TEMP%、Windows\Temp、
+//! INetCache、缩略图缓存、DirectX/NVIDIA 着色器缓存、CrashDumps 等），
+//! **大文件规则默认关闭**（[`CleanupRules::large_file_min_bytes`] 为 None），
+//! 需要显式开启。用户不可重建的数据不在默认白名单内。
+//!
+//! 索引文件自身（位于 %TEMP% 的 `fxxk-index-*.idx`）永远不作为候选。
+
+use std::collections::HashMap;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+
+use crate::core::guard::{PathGuard, ProtectList};
+
+#[cfg(windows)]
+use crate::core::scan::index::{self, CompactIndex, FLAG_DIR};
+
+/// NTFS 根目录的 MFT record 号（与 ntfs-ng / 索引重建一致）。
+const ROOT_RECORD: u64 = 5;
+/// 自己的索引文件前缀（默认缓存在 %TEMP%）。
+const INDEX_ARTIFACT_PREFIX: &str = "fxxk-index-";
+/// 父链深度上限（防成环/损坏索引）。
+const MAX_PARENT_DEPTH: u32 = 1024;
+
+/// 候选类别。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CandidateCategory {
+    /// 位于已知可重建缓存目录内
+    CacheDir,
+    /// 达到用户设定的大文件阈值
+    LargeFile,
+}
+
+impl CandidateCategory {
+    pub fn label(self) -> &'static str {
+        match self {
+            CandidateCategory::CacheDir => "可重建缓存",
+            CandidateCategory::LargeFile => "大文件",
+        }
+    }
+}
+
+/// 一个可清理候选。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CleanupCandidate {
+    /// 索引里的 MFT record 号（二次校验用）
+    pub record: u64,
+    pub path: PathBuf,
+    pub size: u64,
+    pub category: CandidateCategory,
+}
+
+/// 清理规则。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CleanupRules {
+    /// 可重建缓存目录（其下文件为 CacheDir 候选）。默认见 [`default_cache_dirs`]。
+    pub cache_dirs: Vec<PathBuf>,
+    /// 大文件阈值（字节）。默认 `None`（关闭）：仅显式开启后才按大小选候选。
+    pub large_file_min_bytes: Option<u64>,
+}
+
+impl Default for CleanupRules {
+    fn default() -> Self {
+        Self {
+            cache_dirs: default_cache_dirs(),
+            large_file_min_bytes: None,
+        }
+    }
+}
+
+impl CleanupRules {
+    /// 只使用给定缓存目录的规则（测试/自定义场景）。
+    pub fn with_cache_dirs(dirs: impl IntoIterator<Item = PathBuf>) -> Self {
+        Self {
+            cache_dirs: dirs.into_iter().collect(),
+            large_file_min_bytes: None,
+        }
+    }
+}
+
+/// 默认可重建缓存目录（只含明确可重建的缓存，不含用户文档/配置/社交数据）。
+pub fn default_cache_dirs() -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let mut push_unique = |p: PathBuf| {
+        if !p.as_os_str().is_empty() && !dirs.iter().any(|d| PathGuard::same_path(d, &p)) {
+            dirs.push(p);
+        }
+    };
+
+    // %TEMP% / %TMP%
+    push_unique(std::env::temp_dir());
+    if let Ok(tmp) = std::env::var("TMP")
+        && !tmp.is_empty()
+    {
+        push_unique(PathBuf::from(tmp));
+    }
+    if let Ok(system_root) = std::env::var("SystemRoot") {
+        push_unique(PathBuf::from(format!(r"{system_root}\Temp")));
+    }
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        let l = PathBuf::from(&local);
+        for rel in [
+            r"Microsoft\Windows\INetCache",
+            r"Microsoft\Windows\Explorer",
+            r"D3DSCache",
+            r"CrashDumps",
+            r"NVIDIA\DXCache",
+            r"NVIDIA\GLCache",
+        ] {
+            push_unique(l.join(rel));
+        }
+    }
+    dirs
+}
+
+/// 候选选择结果。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Selection {
+    pub candidates: Vec<CleanupCandidate>,
+    /// 候选文件体积之和
+    pub total_bytes: u64,
+    /// 命中规则但被保护名单拦下的数量
+    pub skipped_protected: u64,
+    /// 命中的索引文件自身数量（不清理）
+    pub skipped_artifacts: u64,
+}
+
+impl Selection {
+    /// 按体积降序（同体积按路径排）方便预览最大候选。
+    pub fn sort_by_size(&mut self) {
+        self.candidates
+            .sort_by(|a, b| b.size.cmp(&a.size).then_with(|| a.path.cmp(&b.path)));
+    }
+}
+
+/// 删除时跳过的原因（均表示"未删除"）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SkipReason {
+    /// 命中保护名单
+    Protected,
+    /// 不在允许的卷根内（防越界）
+    OutOfScope,
+    /// 已不存在
+    NotFound,
+    /// 是目录或设备等非普通文件
+    NotRegularFile,
+    /// 符号链接 / 重解析点
+    Symlink,
+    /// 大小与索引快照不符（已被修改）
+    SizeChanged,
+    /// File ID 与索引 record 不符（路径已指向别的文件）
+    FileIdMismatch,
+    /// 无法读取当前文件身份，保守跳过
+    VerifyFailed,
+    /// 共享冲突（正在被其他进程占用）
+    SharingViolation,
+    /// 无权限删除
+    AccessDenied,
+}
+
+impl SkipReason {
+    pub fn label(self) -> &'static str {
+        match self {
+            SkipReason::Protected => "受保护",
+            SkipReason::OutOfScope => "超出范围",
+            SkipReason::NotFound => "已不存在",
+            SkipReason::NotRegularFile => "非普通文件",
+            SkipReason::Symlink => "符号链接/重解析点",
+            SkipReason::SizeChanged => "文件已变化",
+            SkipReason::FileIdMismatch => "文件身份不符",
+            SkipReason::VerifyFailed => "无法校验身份",
+            SkipReason::SharingViolation => "文件被占用",
+            SkipReason::AccessDenied => "无权限",
+        }
+    }
+}
+
+/// 一条被跳过的候选。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeleteSkip {
+    pub path: PathBuf,
+    pub reason: SkipReason,
+    pub detail: String,
+}
+
+/// 一条失败记录（非预期 IO 错误）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeleteFailure {
+    pub path: PathBuf,
+    pub message: String,
+}
+
+/// 删除报告。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DeleteReport {
+    /// true = 只做校验不真删（succeeded/freed_bytes 表示"通过校验、将会删除/释放"）
+    pub dry_run: bool,
+    /// 传入的候选总数
+    pub targets: u64,
+    /// 通过校验收到的候选数：实际删除数（或 dry_run 下的"将删除数"）
+    pub succeeded: u64,
+    /// 释放（或 dry_run 下将释放）的字节数
+    pub freed_bytes: u64,
+    pub skipped: Vec<DeleteSkip>,
+    pub failed: Vec<DeleteFailure>,
+}
+
+// ---- 索引内路径解析 ----
+
+#[cfg(windows)]
+struct DirNode {
+    parent: u64,
+    name_off: u32,
+    name_len: u16,
+}
+
+#[cfg(windows)]
+fn arena_name(arena: &[u8], off: u32, len: u16) -> &str {
+    let start = off as usize;
+    let end = start.saturating_add(len as usize);
+    arena
+        .get(start..end)
+        .and_then(|b| std::str::from_utf8(b).ok())
+        .unwrap_or("")
+}
+
+/// 沿父链解析目录的完整显示路径（`root` 形如 `C:`）。
+#[cfg(windows)]
+fn dir_path(
+    record: u64,
+    dirs: &HashMap<u64, DirNode>,
+    arena: &[u8],
+    root: &str,
+    cache: &mut HashMap<u64, Option<String>>,
+) -> Option<String> {
+    if record == ROOT_RECORD {
+        return Some(root.to_string());
+    }
+    if let Some(hit) = cache.get(&record) {
+        return hit.clone();
+    }
+    let mut chain: Vec<u64> = Vec::new();
+    let mut cur = record;
+    let mut guard = 0u32;
+    let base: Option<String> = loop {
+        if cur == ROOT_RECORD {
+            break Some(root.to_string());
+        }
+        if let Some(hit) = cache.get(&cur) {
+            break hit.clone();
+        }
+        guard += 1;
+        if guard > MAX_PARENT_DEPTH {
+            break None;
+        }
+        let Some(node) = dirs.get(&cur) else {
+            break None;
+        };
+        if chain.contains(&cur) {
+            break None;
+        }
+        chain.push(cur);
+        cur = node.parent;
+    };
+    let Some(mut cur_path) = base else {
+        // 链断/成环：缓存失败，避免每个后代重复走
+        for s in chain {
+            cache.insert(s, None);
+        }
+        cache.insert(record, None);
+        return None;
+    };
+    for &slot in chain.iter().rev() {
+        let node = dirs.get(&slot)?;
+        let name = arena_name(arena, node.name_off, node.name_len);
+        if name.is_empty() {
+            cache.insert(slot, None);
+            cache.insert(record, None);
+            return None;
+        }
+        cur_path.push('\\');
+        cur_path.push_str(name);
+        cache.insert(slot, Some(cur_path.clone()));
+    }
+    cache.get(&record).cloned().unwrap_or(Some(cur_path))
+}
+
+/// 从紧凑索引选出清理候选（纯内存，不访问磁盘，不重新遍历目录）。
+#[cfg(windows)]
+pub(crate) fn select_from_index(
+    idx: &CompactIndex,
+    root: &Path,
+    rules: &CleanupRules,
+    protect: &ProtectList,
+) -> Selection {
+    let root_str = root
+        .to_string_lossy()
+        .trim_end_matches(['\\', '/'])
+        .replace('/', "\\");
+    let arena = idx.arena.as_slice();
+
+    // 目录表：record → 父 record / 名字
+    let mut dirs: HashMap<u64, DirNode> = HashMap::new();
+    for e in &idx.entries {
+        if e.flags & FLAG_DIR == 0 || e.record == ROOT_RECORD {
+            continue;
+        }
+        dirs.entry(e.record).or_insert(DirNode {
+            parent: e.parent,
+            name_off: e.name_off,
+            name_len: e.name_len,
+        });
+    }
+
+    // 缓存目录前缀（规范化小写，用于组件级前缀比较）
+    let prefixes: Vec<String> = rules
+        .cache_dirs
+        .iter()
+        .map(|d| {
+            PathGuard::normalize(d)
+                .path
+                .to_string_lossy()
+                .replace('/', "\\")
+                .to_lowercase()
+                .trim_end_matches('\\')
+                .to_string()
+        })
+        .filter(|s: &String| !s.is_empty())
+        .collect();
+    let prefixes_with_sep: Vec<String> = prefixes.iter().map(|p| format!("{p}\\")).collect();
+
+    let mut path_cache: HashMap<u64, Option<String>> = HashMap::new();
+    // 每个目录是否位于缓存目录下（只对目录做一次路径解析/比较）
+    let mut dir_in_cache: HashMap<u64, bool> = HashMap::new();
+    let dir_records: Vec<u64> = dirs.keys().copied().collect();
+    for rec in dir_records {
+        let under = match dir_path(rec, &dirs, arena, &root_str, &mut path_cache) {
+            Some(p) => {
+                let lp = p.to_lowercase();
+                prefixes_with_sep.iter().any(|pre| lp.starts_with(pre)) || prefixes.contains(&lp)
+            }
+            None => false,
+        };
+        dir_in_cache.insert(rec, under);
+    }
+
+    let large_threshold = rules.large_file_min_bytes.filter(|&n| n > 0);
+    let mut sel = Selection::default();
+
+    for e in &idx.entries {
+        if e.flags & FLAG_DIR != 0 {
+            continue;
+        }
+        let name = arena_name(arena, e.name_off, e.name_len);
+        if name.is_empty() {
+            continue;
+        }
+        // 默认 %TEMP% 里有我们自己的索引文件 —— 永不清理（先于规则判定，
+        // 无论大文件阈值/缓存目录如何配置都不作为候选）
+        if name.starts_with(INDEX_ARTIFACT_PREFIX) {
+            sel.skipped_artifacts += 1;
+            continue;
+        }
+        let under_cache = dir_in_cache.get(&e.parent).copied().unwrap_or(false);
+        let is_large = large_threshold.is_some_and(|t| e.size >= t);
+        if !under_cache && !is_large {
+            continue;
+        }
+        let Some(dir) = dir_path(e.parent, &dirs, arena, &root_str, &mut path_cache) else {
+            continue;
+        };
+        let mut full = dir;
+        full.push('\\');
+        full.push_str(name);
+        let path = PathBuf::from(full);
+
+        if protect.check(&path).is_protected() {
+            sel.skipped_protected += 1;
+            continue;
+        }
+        let category = if under_cache {
+            CandidateCategory::CacheDir
+        } else {
+            CandidateCategory::LargeFile
+        };
+        sel.total_bytes = sel.total_bytes.saturating_add(e.size);
+        sel.candidates.push(CleanupCandidate {
+            record: e.record,
+            path,
+            size: e.size,
+            category,
+        });
+    }
+    sel
+}
+
+/// 加载当前卷已落盘的紧凑索引并选出清理候选（不重新扫描）。
+///
+/// 索引只反映上次扫描/增量持久化时的快照；删除阶段还会做二次校验，
+/// 索引过期不会导致误删（只会让已变化/已删除的候选被跳过）。
+#[cfg(windows)]
+pub fn cleanup_candidates(
+    root: &Path,
+    rules: &CleanupRules,
+    protect: &ProtectList,
+) -> Result<Selection, String> {
+    if !crate::core::scan::mft::is_volume_root(root) {
+        return Err("清理候选仅支持卷根（如 C:/ 或 C:）".into());
+    }
+    let Some(drive) = root
+        .to_string_lossy()
+        .as_bytes()
+        .first()
+        .copied()
+        .map(|b| b as char)
+    else {
+        return Err("无法解析卷盘符".into());
+    };
+    let serial = crate::platform::windows::usn::volume_serial(drive)?;
+    let path = index::index_path(serial);
+    let idx = index::load(&path)
+        .map_err(|e| format!("加载索引失败（请先完成一次管理员扫描以建立索引）: {e}"))?;
+    Ok(select_from_index(&idx, root, rules, protect))
+}
+
+/// 非 Windows：没有卷根索引。
+#[cfg(not(windows))]
+pub fn cleanup_candidates(
+    _root: &Path,
+    _rules: &CleanupRules,
+    _protect: &ProtectList,
+) -> Result<Selection, String> {
+    Err("清理候选仅支持 Windows 卷根索引".into())
+}
+
+/// 把系统错误映射为可预期跳过原因。
+fn classify_delete_error(e: &std::io::Error) -> Option<SkipReason> {
+    #[cfg(windows)]
+    {
+        match e.raw_os_error() {
+            Some(32) => return Some(SkipReason::SharingViolation), // ERROR_SHARING_VIOLATION
+            Some(5) => return Some(SkipReason::AccessDenied),      // ERROR_ACCESS_DENIED
+            Some(2) | Some(3) => return Some(SkipReason::NotFound), // 找不到文件/路径
+            _ => {}
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = e;
+    if e.kind() == ErrorKind::NotFound {
+        Some(SkipReason::NotFound)
+    } else {
+        None
+    }
+}
+
+/// 二次校验并删除候选。`dry_run` 为 true 时只做全套校验、不真删，
+/// 报告中 `succeeded` / `freed_bytes` 表示"通过校验、将会删除/释放"。
+///
+/// `scope_root` 是允许删除的边界（通常为卷根）；候选路径必须位于其下。
+pub fn delete_candidates(
+    candidates: &[CleanupCandidate],
+    scope_root: &Path,
+    protect: &ProtectList,
+    dry_run: bool,
+) -> DeleteReport {
+    let mut report = DeleteReport {
+        dry_run,
+        targets: candidates.len() as u64,
+        ..Default::default()
+    };
+
+    for c in candidates {
+        let normalized = PathGuard::normalize(&c.path).path;
+
+        // 1. 范围：必须在允许根之下（且不能是根自身）
+        if !PathGuard::is_under(&normalized, scope_root)
+            || PathGuard::same_path(&normalized, scope_root)
+        {
+            report.skipped.push(DeleteSkip {
+                path: normalized,
+                reason: SkipReason::OutOfScope,
+                detail: "路径不在允许清理的卷根内".into(),
+            });
+            continue;
+        }
+
+        // 2. 保护名单（执行前再次校验，不信任候选阶段）
+        let level = protect.check(&normalized);
+        if level.is_protected() {
+            report.skipped.push(DeleteSkip {
+                path: normalized,
+                reason: SkipReason::Protected,
+                detail: level.reason().to_string(),
+            });
+            continue;
+        }
+
+        // 3. 状态：存在、普通文件、非符号链接
+        let md = match std::fs::symlink_metadata(&normalized) {
+            Ok(m) => m,
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                report.skipped.push(DeleteSkip {
+                    path: normalized,
+                    reason: SkipReason::NotFound,
+                    detail: "索引中的文件已不存在".into(),
+                });
+                continue;
+            }
+            Err(e) => {
+                report.failed.push(DeleteFailure {
+                    path: normalized,
+                    message: format!("读取元数据失败: {e}"),
+                });
+                continue;
+            }
+        };
+        let ft = md.file_type();
+        if ft.is_symlink() {
+            report.skipped.push(DeleteSkip {
+                path: normalized,
+                reason: SkipReason::Symlink,
+                detail: "不跟随/删除符号链接或重解析点".into(),
+            });
+            continue;
+        }
+        if ft.is_dir() || !ft.is_file() {
+            report.skipped.push(DeleteSkip {
+                path: normalized,
+                reason: SkipReason::NotRegularFile,
+                detail: "不是普通文件".into(),
+            });
+            continue;
+        }
+
+        // 4. 大小与索引快照一致
+        if md.len() != c.size {
+            report.skipped.push(DeleteSkip {
+                path: normalized,
+                reason: SkipReason::SizeChanged,
+                detail: format!("索引记录 {} 字节，当前 {} 字节", c.size, md.len()),
+            });
+            continue;
+        }
+
+        // 5. 文件身份一致（路径仍指向索引里的那个 record）
+        #[cfg(windows)]
+        {
+            let query_path = PathGuard::with_long_prefix(&normalized);
+            match crate::platform::windows::fileid::file_record_id(&query_path) {
+                Ok(id) if id == c.record => {}
+                Ok(id) => {
+                    report.skipped.push(DeleteSkip {
+                        path: normalized,
+                        reason: SkipReason::FileIdMismatch,
+                        detail: format!("索引 record {:#x}，当前 File ID {:#x}", c.record, id),
+                    });
+                    continue;
+                }
+                Err(e) => {
+                    report.skipped.push(DeleteSkip {
+                        path: normalized,
+                        reason: SkipReason::VerifyFailed,
+                        detail: format!("无法读取文件身份，保守跳过: {e}"),
+                    });
+                    continue;
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        let _ = c.record;
+
+        // 6. 通过校验
+        if dry_run {
+            report.succeeded += 1;
+            report.freed_bytes = report.freed_bytes.saturating_add(c.size);
+            continue;
+        }
+
+        match std::fs::remove_file(&normalized) {
+            Ok(()) => {
+                report.succeeded += 1;
+                report.freed_bytes = report.freed_bytes.saturating_add(c.size);
+            }
+            Err(e) => match classify_delete_error(&e) {
+                Some(reason) => report.skipped.push(DeleteSkip {
+                    path: normalized,
+                    reason,
+                    detail: e.to_string(),
+                }),
+                None => report.failed.push(DeleteFailure {
+                    path: normalized,
+                    message: e.to_string(),
+                }),
+            },
+        }
+    }
+    report
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(windows)]
+    use crate::core::scan::index::CompactIndex;
+
+    #[cfg(windows)]
+    fn demo_index() -> CompactIndex {
+        let mut idx = CompactIndex::new(Default::default());
+        // 根 C:\ 下：Temp(20) 和 Users(30)
+        idx.push(20, ROOT_RECORD, 0, "Temp", true);
+        idx.push(30, ROOT_RECORD, 0, "Users", true);
+        idx.push(100, 20, 10, "a.tmp", false);
+        idx.push(101, 20, 20, "fxxk-index-00000000.idx", false);
+        idx.push(102, 30, 30, "important.docx", false);
+        idx
+    }
+
+    #[cfg(windows)]
+    fn protect() -> ProtectList {
+        ProtectList::new()
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn selects_under_cache_dir_without_rescan() {
+        let idx = demo_index();
+        let rules = CleanupRules::with_cache_dirs([PathBuf::from(r"C:\Temp")]);
+        let sel = select_from_index(&idx, Path::new("C:/"), &rules, &protect());
+        assert_eq!(sel.candidates.len(), 1, "只应选中 Temp 下的普通文件");
+        assert_eq!(sel.candidates[0].path, PathBuf::from(r"C:\Temp\a.tmp"));
+        assert_eq!(sel.candidates[0].size, 10);
+        assert_eq!(sel.candidates[0].category, CandidateCategory::CacheDir);
+        assert_eq!(sel.candidates[0].record, 100);
+        assert_eq!(sel.skipped_artifacts, 1, "索引自身文件应被跳过");
+        assert_eq!(sel.total_bytes, 10);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn large_file_rule_is_opt_in_and_skips_artifacts() {
+        let idx = demo_index();
+        let mut rules = CleanupRules::with_cache_dirs(Vec::<PathBuf>::new());
+        // 默认关闭：不选任何候选
+        let none = select_from_index(&idx, Path::new("C:/"), &rules, &protect());
+        assert!(none.candidates.is_empty());
+
+        rules.large_file_min_bytes = Some(25);
+        let sel = select_from_index(&idx, Path::new("C:/"), &rules, &protect());
+        assert_eq!(sel.candidates.len(), 1);
+        assert_eq!(
+            sel.candidates[0].path,
+            PathBuf::from(r"C:\Users\important.docx")
+        );
+        assert_eq!(sel.candidates[0].category, CandidateCategory::LargeFile);
+        assert_eq!(sel.skipped_artifacts, 1, "索引自身文件也不能进候选");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn protected_paths_are_skipped_in_selection() {
+        let idx = demo_index();
+        let mut p = ProtectList::new();
+        // 保护 C:\Temp 整个目录 → 其下文件不应成为候选
+        // 若 C:\Temp 不存在不影响 ProtectList（纯路径判定）
+        p.add_user(Path::new(r"C:\Temp")).unwrap();
+        let rules = CleanupRules::with_cache_dirs([PathBuf::from(r"C:\Temp")]);
+        let sel = select_from_index(&idx, Path::new("C:/"), &rules, &p);
+        assert!(sel.candidates.is_empty());
+        assert_eq!(sel.skipped_protected, 1);
+    }
+
+    // ---- 删除校验（真实临时目录，记录号来自当前文件） ----
+
+    fn work_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "fxxk-cleanup-{}-{}-{}",
+            tag,
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[cfg(windows)]
+    fn candidate_for(path: &Path, size: u64) -> CleanupCandidate {
+        let record = crate::platform::windows::fileid::file_record_id(path).unwrap();
+        CleanupCandidate {
+            record,
+            path: path.to_path_buf(),
+            size,
+            category: CandidateCategory::CacheDir,
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn delete_verifies_and_removes_files() {
+        let dir = work_dir("ok");
+        let a = dir.join("a.txt");
+        let b = dir.join("b.txt");
+        std::fs::write(&a, b"abc").unwrap();
+        std::fs::write(&b, b"hello").unwrap();
+
+        let cands = vec![candidate_for(&a, 3), candidate_for(&b, 5)];
+        let report = delete_candidates(&cands, &dir, &protect(), false);
+        assert_eq!(report.succeeded, 2);
+        assert_eq!(report.freed_bytes, 8);
+        assert!(report.skipped.is_empty(), "{:?}", report.skipped);
+        assert!(report.failed.is_empty());
+        assert!(!a.exists() && !b.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn dry_run_verifies_but_keeps_files() {
+        let dir = work_dir("dry");
+        let a = dir.join("a.txt");
+        std::fs::write(&a, b"12345").unwrap();
+        let cands = vec![candidate_for(&a, 5)];
+        let report = delete_candidates(&cands, &dir, &protect(), true);
+        assert!(report.dry_run);
+        assert_eq!(report.succeeded, 1);
+        assert_eq!(report.freed_bytes, 5);
+        assert!(a.exists(), "dry_run 不能真的删除");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn stale_or_mismatched_candidates_are_skipped() {
+        let dir = work_dir("skip");
+        let size_changed = dir.join("size.txt");
+        let id_mismatch = dir.join("id.txt");
+        let missing = dir.join("gone.txt");
+        std::fs::write(&size_changed, b"12345").unwrap();
+        std::fs::write(&id_mismatch, b"abc").unwrap();
+
+        // 大小变了
+        let mut c_size = candidate_for(&size_changed, 5);
+        c_size.size = 99;
+        // 身份不符
+        let mut c_id = candidate_for(&id_mismatch, 3);
+        c_id.record ^= 0x5A5A;
+        // 已删除
+        let gone_rec = crate::platform::windows::fileid::file_record_id(&size_changed).unwrap();
+        let c_missing = CleanupCandidate {
+            record: gone_rec,
+            path: missing.clone(),
+            size: 1,
+            category: CandidateCategory::CacheDir,
+        };
+
+        let report = delete_candidates(&[c_size, c_id, c_missing], &dir, &protect(), false);
+        assert_eq!(report.succeeded, 0);
+        assert_eq!(report.skipped.len(), 3);
+        assert!(
+            report
+                .skipped
+                .iter()
+                .any(|s| s.reason == SkipReason::SizeChanged)
+        );
+        assert!(
+            report
+                .skipped
+                .iter()
+                .any(|s| s.reason == SkipReason::FileIdMismatch)
+        );
+        assert!(
+            report
+                .skipped
+                .iter()
+                .any(|s| s.reason == SkipReason::NotFound)
+        );
+        assert!(
+            size_changed.exists() && id_mismatch.exists(),
+            "跳过的文件不能被删"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn protected_and_out_of_scope_are_skipped() {
+        let dir = work_dir("guard");
+        let a = dir.join("a.txt");
+        std::fs::write(&a, b"data").unwrap();
+        let c = candidate_for(&a, 4);
+
+        // 保护该文件
+        let mut p = ProtectList::new();
+        p.add_user(&a).unwrap();
+        let report = delete_candidates(std::slice::from_ref(&c), &dir, &p, false);
+        assert_eq!(report.succeeded, 0);
+        assert_eq!(report.skipped[0].reason, SkipReason::Protected);
+        assert!(a.exists());
+
+        // 超出 scope_root
+        let other = work_dir("guard-scope");
+        let report2 = delete_candidates(std::slice::from_ref(&c), &other, &protect(), false);
+        assert_eq!(report2.succeeded, 0);
+        assert_eq!(report2.skipped[0].reason, SkipReason::OutOfScope);
+        assert!(a.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&other);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn directories_are_not_deleted_by_file_cleanup() {
+        let dir = work_dir("nodir");
+        let sub = dir.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let record = crate::platform::windows::fileid::file_record_id(&sub).unwrap();
+        let c = CleanupCandidate {
+            record,
+            path: sub.clone(),
+            size: 0,
+            category: CandidateCategory::CacheDir,
+        };
+        let report = delete_candidates(&[c], &dir, &protect(), false);
+        assert_eq!(report.skipped[0].reason, SkipReason::NotRegularFile);
+        assert!(sub.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn default_cache_dirs_are_nonempty_and_protected_aware() {
+        let dirs = default_cache_dirs();
+        assert!(!dirs.is_empty());
+        // 默认规则不会包含用户文档目录
+        let docs = std::env::var("USERPROFILE")
+            .map(|p| PathBuf::from(p).join("Documents"))
+            .unwrap_or_default();
+        if !docs.as_os_str().is_empty() {
+            assert!(
+                !dirs.iter().any(|d| PathGuard::same_path(d, &docs)),
+                "默认缓存目录不应包含 Documents"
+            );
+        }
+    }
+}

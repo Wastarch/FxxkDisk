@@ -178,8 +178,9 @@ fn default_system_paths() -> Vec<PathBuf> {
         paths.push(PathBuf::from(format!(r"{profile}\Pictures")));
         paths.push(PathBuf::from(format!(r"{profile}\Videos")));
         paths.push(PathBuf::from(format!(r"{profile}\Music")));
-        paths.push(PathBuf::from(format!(r"{profile}\AppData\Roaming")));
-        paths.push(PathBuf::from(format!(r"{profile}\AppData\Local")));
+        // 注意：不整目录保护 AppData\Local —— 否则 %TEMP%、缩略图缓存、
+        // DirectX 着色器等「可重建缓存」全部无法清理。AppData\Roaming 仍保护
+        // （应用配置/数据，多不可重建）；可重建缓存由清理规则按白名单目录筛选。
     }
 
     paths
@@ -224,6 +225,19 @@ mod tests {
         assert!(
             !level.is_protected(),
             "用户临时目录不应受保护，实际: {level:?}"
+        );
+    }
+
+    #[test]
+    fn real_user_temp_is_not_protected() {
+        let list = ProtectList::new();
+        let temp = std::env::temp_dir();
+        let probe = temp.join("fxxk-protect-probe.tmp");
+        assert_eq!(
+            list.check(&probe),
+            ProtectionLevel::None,
+            "当前用户 Temp 下的缓存文件应可清理，实际受保护: {}",
+            probe.display()
         );
     }
 

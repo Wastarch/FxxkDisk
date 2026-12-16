@@ -89,7 +89,7 @@ pub(super) fn start_usn(
 ///
 /// MFT 只能扫整个卷，无法只扫子树。非卷根必须回退 Walk，
 /// 否则会把整个卷的结果错误地挂到用户请求的目录上。
-pub(super) fn is_volume_root(path: &Path) -> bool {
+pub(crate) fn is_volume_root(path: &Path) -> bool {
     let s = path.to_string_lossy();
     let b = s.as_bytes();
     if b.len() < 2 || !b[0].is_ascii_alphabetic() || b[1] != b':' {
